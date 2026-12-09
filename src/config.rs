@@ -19,7 +19,7 @@ pub struct Config {
     pub pos_px: Option<[i32; 2]>,
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
     ProjectDirs::from("", "", "quick-open").map(|d| d.config_dir().join("config.json"))
 }
 

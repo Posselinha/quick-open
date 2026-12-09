@@ -22,7 +22,7 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
 | Abrir ou fechar o arco pelo teclado | **Ctrl+Alt+Shift+Q**, de qualquer programa |
 | Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **5**, na ordem do arco |
-| Fechar o programa | Botão direito no círculo azul |
+| Menu (Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul |
 
 O arco também fecha sozinho quando você clica fora dele.
 
@@ -52,16 +52,9 @@ A versão release roda sem janela de console. Só uma cópia do widget roda por 
    Copy-Item ".\target\release\quick-open.exe" "$env:LOCALAPPDATA\Programs\quick-open\" -Force
    ```
 
-2. Crie o atalho na pasta de inicialização:
+2. Abra essa cópia, clique com o botão direito no círculo azul e marque **Iniciar com o Windows**. O widget passa a abrir no login a partir do executável que estava rodando quando você marcou.
 
-   ```powershell
-   $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Startup'))\Quick Open.lnk")
-   $s.TargetPath = "$env:LOCALAPPDATA\Programs\quick-open\quick-open.exe"
-   $s.WorkingDirectory = "$env:LOCALAPPDATA\Programs\quick-open"
-   $s.Save()
-   ```
-
-Para desativar, apague o atalho `Quick Open` da pasta que abre com `shell:startup` (no Win+R).
+Para desativar, desmarque a mesma opção. Ela grava o valor `Quick Open` em `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Um atalho `Quick Open.lnk` antigo na pasta `shell:startup` também conta como ligado e é removido ao desmarcar.
 
 Depois de recompilar, repita o passo 1 para atualizar a cópia instalada.
 

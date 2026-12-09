@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::mpsc::{self, Receiver};
 
@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
@@ -32,6 +32,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MessageBoxW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_HAND, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
@@ -43,8 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout};
-use crate::config::MAX_FOLDERS;
-use crate::launcher;
+use crate::config::{self, MAX_FOLDERS};
+use crate::{autostart, launcher};
 use crate::render::{Canvas, Fonts};
 
 // Constantes que o windows-sys espalha por outros módulos.
@@ -53,6 +56,11 @@ const MK_LBUTTON: usize = 0x0001;
 const WM_APP_BLUR: u32 = WM_APP + 1;
 const WM_APP_PICKED: u32 = WM_APP + 2;
 const WM_APP_DPI: u32 = WM_APP + 3;
+const WM_APP_MENU: u32 = WM_APP + 4;
+/// Comandos do menu do botão direito.
+const MENU_AUTOSTART: u32 = 1;
+const MENU_CONFIG: u32 = 2;
+const MENU_QUIT: u32 = 3;
 /// Atalhos globais: Ctrl+Alt+Shift. Sem o Shift, Ctrl+Alt é o AltGr nos teclados
 /// ABNT2 e roubaria o "/" (AltGr+Q) e o ¹²³£¢ (AltGr+1…5) de todos os programas.
 const HOTKEY_MODS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
@@ -533,10 +541,58 @@ impl State {
     }
 
     fn on_right_up(&mut self, p: (f32, f32)) {
-        if self.app.hit(p) == Some(Target::Big) {
-            self.save_position();
-            unsafe { DestroyWindow(self.hwnd) };
+        if self.app.hit(p) == Some(Target::Big) && self.drag.is_none() && self.app.reorder.is_none() {
+            // O menu roda um loop modal que despacha outras mensagens: abre depois,
+            // fora deste handler e sem o estado emprestado.
+            unsafe { PostMessageW(self.hwnd, WM_APP_MENU, 0, 0) };
         }
+    }
+
+    fn quit(&mut self) {
+        self.save_position();
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Mostra o menu do botão direito no cursor e devolve o comando escolhido (0 = nenhum).
+/// Não toca no estado: durante o menu, outras mensagens podem chegar ao `wndproc`.
+fn track_menu(hwnd: HWND, autostart_on: bool) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        let check = if autostart_on { MF_CHECKED } else { MF_UNCHECKED };
+        let autostart = wide("Iniciar com o Windows");
+        let config = wide("Abrir config.json");
+        let quit = wide("Sair");
+        AppendMenuW(menu, MF_STRING | check, MENU_AUTOSTART as usize, autostart.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_CONFIG as usize, config.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr());
+
+        // Sem isso o menu não fecha ao clicar fora (comportamento documentado do Windows).
+        SetForegroundWindow(hwnd);
+        let (x, y) = cursor_pos();
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        cmd as u32
+    }
+}
+
+fn show_error(hwnd: HWND, text: &str) {
+    let (text, title) = (wide(text), wide("Quick Open"));
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+}
+
+/// Abre o config.json no programa associado a `.json`.
+fn open_config(hwnd: HWND, path: &Path) {
+    let (verb, file) = (wide("open"), wide(&path.to_string_lossy()));
+    let r = unsafe { ShellExecuteW(hwnd, verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    // Valores até 32 indicam erro.
+    if r as isize <= 32 {
+        show_error(hwnd, &format!("Não foi possível abrir {}", path.display()));
     }
 }
 
@@ -613,6 +669,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.set_expanded(false);
                 } else if was_reordering {
                     s.present();
+                }
+                0
+            }
+            WM_APP_MENU => {
+                let autostart_on = autostart::is_enabled();
+                // Nenhuma referência ao estado vive durante o menu nem as caixas de erro.
+                match track_menu(hwnd, autostart_on) {
+                    MENU_QUIT => (*ptr).quit(),
+                    MENU_AUTOSTART => {
+                        if let Err(e) = autostart::set(!autostart_on) {
+                            show_error(hwnd, &e);
+                        }
+                    }
+                    MENU_CONFIG => match config::config_path() {
+                        Some(path) => {
+                            if !path.exists() {
+                                (*ptr).app.config.save();
+                            }
+                            open_config(hwnd, &path);
+                        }
+                        None => show_error(hwnd, "Pasta de configuração não encontrada"),
+                    },
+                    _ => {}
                 }
                 0
             }
