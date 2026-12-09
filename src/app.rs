@@ -17,11 +17,17 @@ const BIG_R: f32 = 25.0;
 const EXP_W: f32 = 300.0;
 const EXP_H: f32 = 170.0;
 /// Quanto a janela sobe ao expandir, para o círculo grande não sair do lugar.
-pub const EXP_SHIFT_Y: f32 = EXP_H / 2.0 - ICON_SIZE / 2.0;
+const EXP_SHIFT_Y: f32 = EXP_H / 2.0 - ICON_SIZE / 2.0;
 
 const SMALL_R: f32 = 15.0;
 const ORBIT: f32 = BIG_R + 12.0 + SMALL_R;
 const STEP_DEG: f32 = 30.0;
+/// Até onde o arco pode girar para cima/baixo (ângulo da bolinha mais extrema).
+const MAX_ARC_DEG: f32 = 110.0;
+/// Espaço à direita do centro que basta para abrir para a direita (bolinhas + rótulo).
+const ROOM_FOR_RIGHT: f32 = ORBIT + SMALL_R + 120.0;
+/// Folga entre as bolinhas e a borda da área de trabalho.
+const EDGE_MARGIN: f32 = 4.0;
 const BADGE_R: f32 = 7.0;
 const LABEL_SIZE: f32 = 13.0;
 
@@ -43,7 +49,64 @@ pub enum Target {
     Badge(usize),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Para que lado do círculo grande o arco abre.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    Right,
+    Left,
+}
+
+/// Disposição do arco, calculada ao expandir conforme o espaço na tela.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Layout {
+    pub side: Side,
+    /// Rotação do arco em graus (positivo = para baixo), para não sair da tela
+    /// quando o ícone está perto do topo ou da base.
+    pub base_deg: f32,
+    /// Faixa horizontal visível na tela, em coordenadas da janela (limita o rótulo).
+    pub visible_x: (f32, f32),
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { side: Side::Right, base_deg: 0.0, visible_x: (0.0, EXP_W) }
+    }
+}
+
+/// Escolhe o lado e a rotação do arco.
+/// `center`: centro do círculo grande na tela; `work`: área de trabalho
+/// (left, top, right, bottom). Tudo em pontos lógicos.
+pub fn choose_layout(bubbles: usize, center: (f32, f32), work: (f32, f32, f32, f32)) -> Layout {
+    let room_right = work.2 - center.0;
+    let room_left = center.0 - work.0;
+    let side = if room_right >= ROOM_FOR_RIGHT || room_right >= room_left {
+        Side::Right
+    } else {
+        Side::Left
+    };
+
+    // Rotação: a bolinha de cima e a de baixo precisam caber na vertical.
+    let half = (bubbles.max(1) as f32 - 1.0) / 2.0 * STEP_DEG;
+    let top_lim = work.1 + EDGE_MARGIN + SMALL_R;
+    let bottom_lim = work.3 - EDGE_MARGIN - SMALL_R;
+    // sin(base - half) >= a  e  sin(base + half) <= b. Fora de [-1, 1] o limite
+    // está longe demais para importar, então a restrição deixa de existir.
+    let a = (top_lim - center.1) / ORBIT;
+    let b = (bottom_lim - center.1) / ORBIT;
+    let min_base = if a <= -1.0 { f32::NEG_INFINITY } else { half + a.min(1.0).asin().to_degrees() };
+    let max_base = if b >= 1.0 { f32::INFINITY } else { b.max(-1.0).asin().to_degrees() - half };
+    let mut base = if min_base <= max_base {
+        0.0f32.clamp(min_base, max_base)
+    } else {
+        (min_base + max_base) / 2.0
+    };
+    let limit = (MAX_ARC_DEG - half).max(0.0);
+    base = base.clamp(-limit, limit);
+
+    Layout { side, base_deg: base, visible_x: (0.0, EXP_W) }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BubbleKind {
     Folder(usize),
     Add,
@@ -52,11 +115,17 @@ pub enum BubbleKind {
 struct BubbleGeo {
     kind: BubbleKind,
     c: (f32, f32),
+    side: Side,
 }
 
 impl BubbleGeo {
+    /// Selo de remover, no canto de cima do lado de fora do arco.
     fn badge(&self) -> (f32, f32) {
-        (self.c.0 + SMALL_R * 0.75, self.c.1 - SMALL_R * 0.75)
+        let dx = match self.side {
+            Side::Right => SMALL_R * 0.75,
+            Side::Left => -SMALL_R * 0.75,
+        };
+        (self.c.0 + dx, self.c.1 - SMALL_R * 0.75)
     }
 }
 
@@ -73,6 +142,8 @@ pub struct App {
     pub picking: bool,
     /// Posição do mouse sobre a janela.
     pub hover: Option<(f32, f32)>,
+    /// Disposição do arco no modo expandido.
+    pub layout: Layout,
 }
 
 impl App {
@@ -83,6 +154,7 @@ impl App {
             errors: HashMap::new(),
             picking: false,
             hover: None,
+            layout: Layout::default(),
         }
     }
 
@@ -96,8 +168,27 @@ impl App {
     }
 
     fn center(&self) -> (f32, f32) {
-        let h = self.size().1;
-        (ICON_SIZE / 2.0, h / 2.0)
+        let (w, h) = self.size();
+        match (self.expanded, self.layout.side) {
+            (true, Side::Left) => (w - ICON_SIZE / 2.0, h / 2.0),
+            _ => (ICON_SIZE / 2.0, h / 2.0),
+        }
+    }
+
+    /// Onde fica o canto do ícone (a janela do modo mínimo) dentro da janela atual.
+    /// Serve para o círculo grande não sair do lugar ao expandir e recolher.
+    pub fn icon_offset(&self) -> (f32, f32) {
+        match (self.expanded, self.layout.side) {
+            (false, _) => (0.0, 0.0),
+            (true, Side::Right) => (0.0, EXP_SHIFT_Y),
+            (true, Side::Left) => (EXP_W - ICON_SIZE, EXP_SHIFT_Y),
+        }
+    }
+
+    /// Quantidade de bolinhas no arco (pastas + o "+", se couber mais uma).
+    pub fn bubble_count(&self) -> usize {
+        let n = self.config.folders.len();
+        if n < MAX_FOLDERS { n + 1 } else { n }
     }
 
     fn bubbles(&self) -> Vec<BubbleGeo> {
@@ -111,13 +202,16 @@ impl App {
         }
         let n = kinds.len() as f32;
         let center = self.center();
+        let side = self.layout.side;
+        let dir = if side == Side::Right { 1.0 } else { -1.0 };
         kinds
             .into_iter()
             .enumerate()
             .map(|(i, kind)| {
-                let angle = (i as f32 - (n - 1.0) / 2.0) * STEP_DEG * PI / 180.0;
-                let c = (center.0 + angle.cos() * ORBIT, center.1 + angle.sin() * ORBIT);
-                BubbleGeo { kind, c }
+                let deg = self.layout.base_deg + (i as f32 - (n - 1.0) / 2.0) * STEP_DEG;
+                let angle = deg * PI / 180.0;
+                let c = (center.0 + dir * angle.cos() * ORBIT, center.1 + angle.sin() * ORBIT);
+                BubbleGeo { kind, c, side }
             })
             .collect()
     }
@@ -233,11 +327,23 @@ impl App {
         }
 
         if let (Some((c, text, is_error)), Some(font)) = (label, fonts.ui.as_ref()) {
-            let x = c.0 + SMALL_R + 10.0;
+            // O rótulo fica do lado de fora do arco e não passa da borda da tela.
             let pad = (8.0, 5.0);
-            let max_w = EXP_W - x - pad.0 * 2.0 - 2.0;
-            let text = truncate(font, &text, LABEL_SIZE, max_w);
+            let (lo, hi) = (
+                self.layout.visible_x.0.max(2.0),
+                self.layout.visible_x.1.min(EXP_W - 2.0),
+            );
+            let gap = SMALL_R + 10.0;
+            let max_w = match self.layout.side {
+                Side::Right => hi - (c.0 + gap),
+                Side::Left => (c.0 - gap) - lo,
+            } - pad.0 * 2.0;
+            let text = truncate(font, &text, LABEL_SIZE, max_w.max(0.0));
             let w = measure(font, &text, LABEL_SIZE);
+            let x = match self.layout.side {
+                Side::Right => c.0 + gap,
+                Side::Left => c.0 - gap - w - pad.0 * 2.0,
+            };
             let h = LABEL_SIZE + pad.1 * 2.0;
             canvas.round_rect(x, c.1 - h / 2.0, w + pad.0 * 2.0, h, 6.0, LABEL_BG);
             let color = if is_error { ERROR_RED } else { WHITE };
@@ -281,4 +387,113 @@ fn initials(path: &Path) -> String {
         [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
     };
     s.to_uppercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: (f32, f32, f32, f32) = (0.0, 0.0, 1536.0, 824.0);
+
+    #[test]
+    fn no_meio_da_tela_abre_para_a_direita_sem_girar() {
+        let l = choose_layout(5, (700.0, 400.0), WORK);
+        assert_eq!(l.side, Side::Right);
+        assert_eq!(l.base_deg, 0.0);
+    }
+
+    #[test]
+    fn perto_da_borda_direita_abre_para_a_esquerda() {
+        let l = choose_layout(3, (1536.0 - 40.0, 400.0), WORK);
+        assert_eq!(l.side, Side::Left);
+    }
+
+    #[test]
+    fn perto_da_borda_esquerda_continua_para_a_direita() {
+        let l = choose_layout(3, (30.0, 400.0), WORK);
+        assert_eq!(l.side, Side::Right);
+    }
+
+    #[test]
+    fn perto_do_topo_gira_para_baixo_e_cabe() {
+        let center = (700.0, 30.0);
+        let l = choose_layout(5, center, WORK);
+        assert!(l.base_deg > 0.0);
+        let top = l.base_deg - 60.0;
+        let y = center.1 + top.to_radians().sin() * ORBIT - SMALL_R;
+        assert!(y >= WORK.1, "bolinha de cima em y={y}");
+    }
+
+    #[test]
+    fn perto_da_base_gira_para_cima_e_cabe() {
+        let center = (700.0, 824.0 - 30.0);
+        let l = choose_layout(5, center, WORK);
+        assert!(l.base_deg < 0.0);
+        let bottom = l.base_deg + 60.0;
+        let y = center.1 + bottom.to_radians().sin() * ORBIT + SMALL_R;
+        assert!(y <= WORK.3, "bolinha de baixo em y={y}");
+    }
+
+    #[test]
+    fn giro_respeita_o_limite() {
+        // Tela minúscula: não dá para caber tudo, mas o giro fica limitado.
+        let l = choose_layout(5, (100.0, 10.0), (0.0, 0.0, 400.0, 40.0));
+        assert!(l.base_deg.abs() <= MAX_ARC_DEG - 60.0 + 0.001);
+    }
+
+    fn app_com(pastas: usize, layout: Layout) -> App {
+        let mut cfg = Config::default();
+        for i in 0..pastas {
+            cfg.add_folder(PathBuf::from(format!("C:\\p{i}")));
+        }
+        let mut app = App::new(cfg);
+        app.expanded = true;
+        app.layout = layout;
+        app
+    }
+
+    #[test]
+    fn bolinhas_ficam_do_lado_escolhido() {
+        for side in [Side::Right, Side::Left] {
+            let app = app_com(3, Layout { side, ..Layout::default() });
+            let center = app.center();
+            for g in app.bubbles() {
+                match side {
+                    Side::Right => assert!(g.c.0 > center.0),
+                    Side::Left => assert!(g.c.0 < center.0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_acerta_circulo_bolinha_e_selo() {
+        let app = app_com(2, Layout { side: Side::Left, ..Layout::default() });
+        assert_eq!(app.hit(app.center()), Some(Target::Big));
+        let geos = app.bubbles();
+        assert_eq!(app.hit(geos[0].c), Some(Target::Bubble(0)));
+        assert_eq!(app.hit(geos[0].badge()), Some(Target::Badge(0)));
+        // O "+" (último) não tem selo.
+        assert_eq!(app.bubble_kind(2), Some(BubbleKind::Add));
+        assert_eq!(app.hit((1.0, 1.0)), None);
+    }
+
+    #[test]
+    fn deslocamento_do_icone_mantem_o_circulo_no_lugar() {
+        for side in [Side::Right, Side::Left] {
+            let mut app = app_com(1, Layout { side, ..Layout::default() });
+            let off = app.icon_offset();
+            let c_exp = app.center();
+            app.expanded = false;
+            let c_min = app.center();
+            assert_eq!((c_exp.0 - off.0, c_exp.1 - off.1), c_min);
+        }
+    }
+
+    #[test]
+    fn iniciais() {
+        assert_eq!(initials(Path::new("quick-open")), "QO");
+        assert_eq!(initials(Path::new("projetos")), "PR");
+        assert_eq!(initials(Path::new("ERP Instituto G10 Bio")), "EI");
+    }
 }

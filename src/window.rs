@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{App, BubbleKind, EXP_SHIFT_Y, ICON_SIZE, Target};
+use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout};
 use crate::launcher;
 use crate::render::{Canvas, Fonts};
 
@@ -82,6 +82,8 @@ struct State {
     tracking_leave: bool,
     last_key: (Option<Target>, Option<usize>),
     picker: Option<Receiver<Option<PathBuf>>>,
+    /// Modo de teste (`QUICK_OPEN_EXPANDED`): o arco não recolhe ao perder o foco.
+    keep_open: bool,
 }
 
 impl State {
@@ -142,48 +144,101 @@ impl State {
         }
     }
 
+    /// Deslocamento, em pixels, do canto do ícone dentro da janela atual.
+    fn icon_offset_px(&self) -> (i32, i32) {
+        let (x, y) = self.app.icon_offset();
+        ((x * self.scale).round() as i32, (y * self.scale).round() as i32)
+    }
+
+    /// Canto superior esquerdo do ícone (o círculo grande) na tela, em pixels.
+    fn icon_pos(&self) -> (i32, i32) {
+        let off = self.icon_offset_px();
+        (self.pos.0 + off.0, self.pos.1 + off.1)
+    }
+
+    fn set_icon_pos(&mut self, icon: (i32, i32)) {
+        let off = self.icon_offset_px();
+        self.pos = (icon.0 - off.0, icon.1 - off.1);
+    }
+
+    /// Área de trabalho (sem a barra de tarefas) do monitor mais próximo do ícone.
+    fn work_area(&self, icon: (i32, i32)) -> Option<RECT> {
+        let size = (ICON_SIZE * self.scale).ceil() as i32;
+        let rect = RECT { left: icon.0, top: icon.1, right: icon.0 + size, bottom: icon.1 + size };
+        unsafe {
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+            (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+        }
+    }
+
+    /// Escolhe o lado e o giro do arco para o espaço disponível e reposiciona a
+    /// janela expandida de modo que o círculo grande fique onde o ícone está.
+    fn relayout(&mut self, icon: (i32, i32)) {
+        let s = self.scale;
+        if let Some(work) = self.work_area(icon) {
+            let center = (
+                icon.0 as f32 / s + ICON_SIZE / 2.0,
+                icon.1 as f32 / s + ICON_SIZE / 2.0,
+            );
+            let work_l = (
+                work.left as f32 / s,
+                work.top as f32 / s,
+                work.right as f32 / s,
+                work.bottom as f32 / s,
+            );
+            self.app.layout = choose_layout(self.app.bubble_count(), center, work_l);
+            self.set_icon_pos(icon);
+            self.app.layout.visible_x = (
+                (work.left - self.pos.0) as f32 / s,
+                (work.right - self.pos.0) as f32 / s,
+            );
+        } else {
+            self.set_icon_pos(icon);
+        }
+    }
+
     fn set_expanded(&mut self, expanded: bool) {
         if self.app.expanded == expanded {
             return;
         }
-        let shift = (EXP_SHIFT_Y * self.scale).round() as i32;
-        self.pos.1 += if expanded { -shift } else { shift };
+        let icon = self.icon_pos();
         self.app.expanded = expanded;
+        if expanded {
+            self.relayout(icon);
+        } else {
+            self.set_icon_pos(icon);
+        }
         self.present();
         if expanded {
             unsafe { SetForegroundWindow(self.hwnd) };
         }
     }
 
+    /// Recalcula o arco depois de adicionar ou remover uma pasta (muda a quantidade).
+    fn refresh_arc(&mut self) {
+        if self.app.expanded {
+            let icon = self.icon_pos();
+            self.relayout(icon);
+        }
+        self.present();
+    }
+
     /// Traz o ícone de volta para a tela se a posição o deixou fora dela, total ou
     /// parcialmente (monitor desconectado, resolução ou escala alterada).
     /// O ícone vai para a borda mais próxima da área de trabalho do monitor mais perto.
     fn ensure_visible(&mut self) {
-        let icon = (ICON_SIZE * self.scale).ceil() as i32;
-        let shift = if self.app.expanded {
-            (EXP_SHIFT_Y * self.scale).round() as i32
-        } else {
-            0
-        };
-        let icon_pos = (self.pos.0, self.pos.1 + shift);
-        let rect = RECT {
-            left: icon_pos.0,
-            top: icon_pos.1,
-            right: icon_pos.0 + icon,
-            bottom: icon_pos.1 + icon,
-        };
-        let work = unsafe {
-            let mut info: MONITORINFO = zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
+        let icon = self.icon_pos();
+        let Some(work) = self.work_area(icon) else { return };
+        let size = (ICON_SIZE * self.scale).ceil() as i32;
+        let fixed = clamp_into(icon, (size, size), (work.left, work.top, work.right, work.bottom));
+        if fixed != icon {
+            if self.app.expanded {
+                self.relayout(fixed);
+            } else {
+                self.set_icon_pos(fixed);
             }
-            info.rcWork
-        };
-        let fixed = clamp_into(icon_pos, (icon, icon), (work.left, work.top, work.right, work.bottom));
-        if fixed != icon_pos {
-            self.pos = (fixed.0, fixed.1 - shift);
             self.present();
             self.save_position();
         }
@@ -191,11 +246,8 @@ impl State {
 
     /// Salva a posição do ícone (sempre a do modo mínimo), em pontos lógicos.
     fn save_position(&mut self) {
-        let mut y = self.pos.1 as f32 / self.scale;
-        if self.app.expanded {
-            y += EXP_SHIFT_Y;
-        }
-        self.app.config.pos = Some([self.pos.0 as f32 / self.scale, y]);
+        let (x, y) = self.icon_pos();
+        self.app.config.pos = Some([x as f32 / self.scale, y as f32 / self.scale]);
         self.app.config.save();
     }
 
@@ -300,7 +352,7 @@ impl State {
                     let removed = self.app.config.folders.remove(idx);
                     self.app.errors.remove(&removed);
                     self.app.config.save();
-                    self.present();
+                    self.refresh_arc();
                 }
             }
         }
@@ -332,7 +384,7 @@ impl State {
             self.app.config.save();
         }
         self.app.picking = false;
-        self.present();
+        self.refresh_arc();
         unsafe { SetForegroundWindow(self.hwnd) };
     }
 
@@ -399,7 +451,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_BLUR => {
                 let s = &mut *ptr;
-                if s.app.expanded && !s.app.picking && s.drag.is_none() {
+                if s.app.expanded && !s.app.picking && s.drag.is_none() && !s.keep_open {
                     s.set_expanded(false);
                 }
                 0
@@ -474,11 +526,16 @@ pub fn run(app: App) {
             tracking_leave: false,
             last_key: (None, None),
             picker: None,
+            keep_open: std::env::var_os("QUICK_OPEN_EXPANDED").is_some(),
         });
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         (*ptr).ensure_visible();
         (*ptr).present();
+        // Para testes e capturas de tela: abre já com o arco expandido.
+        if (*ptr).keep_open {
+            (*ptr).set_expanded(true);
+        }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg: MSG = zeroed();
