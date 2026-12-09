@@ -14,7 +14,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    ReleaseDC, SelectObject,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC,
+    SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -31,11 +32,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{App, BubbleKind, EXP_SHIFT_Y, Target};
+use crate::app::{App, BubbleKind, EXP_SHIFT_Y, ICON_SIZE, Target};
 use crate::launcher;
 use crate::render::{Canvas, Fonts};
 
@@ -151,6 +152,40 @@ impl State {
         self.present();
         if expanded {
             unsafe { SetForegroundWindow(self.hwnd) };
+        }
+    }
+
+    /// Traz o ícone de volta para a tela se a posição o deixou fora dela, total ou
+    /// parcialmente (monitor desconectado, resolução ou escala alterada).
+    /// O ícone vai para a borda mais próxima da área de trabalho do monitor mais perto.
+    fn ensure_visible(&mut self) {
+        let icon = (ICON_SIZE * self.scale).ceil() as i32;
+        let shift = if self.app.expanded {
+            (EXP_SHIFT_Y * self.scale).round() as i32
+        } else {
+            0
+        };
+        let icon_pos = (self.pos.0, self.pos.1 + shift);
+        let rect = RECT {
+            left: icon_pos.0,
+            top: icon_pos.1,
+            right: icon_pos.0 + icon,
+            bottom: icon_pos.1 + icon,
+        };
+        let work = unsafe {
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            info.rcWork
+        };
+        let fixed = clamp_into(icon_pos, (icon, icon), (work.left, work.top, work.right, work.bottom));
+        if fixed != icon_pos {
+            self.pos = (fixed.0, fixed.1 - shift);
+            self.present();
+            self.save_position();
         }
     }
 
@@ -373,6 +408,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (*ptr).on_picked();
                 0
             }
+            WM_DISPLAYCHANGE => {
+                (*ptr).ensure_visible();
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_DPICHANGED => {
                 let s = &mut *ptr;
                 s.scale = (wp & 0xFFFF) as f32 / 96.0;
@@ -438,6 +477,7 @@ pub fn run(app: App) {
         });
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        (*ptr).ensure_visible();
         (*ptr).present();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -448,5 +488,51 @@ pub fn run(app: App) {
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(ptr));
+    }
+}
+
+/// Posição que mantém um retângulo de tamanho `size` inteiro dentro de `area`
+/// (left, top, right, bottom), movendo o mínimo possível.
+fn clamp_into(pos: (i32, i32), size: (i32, i32), area: (i32, i32, i32, i32)) -> (i32, i32) {
+    let x = pos.0.min(area.2 - size.0).max(area.0);
+    let y = pos.1.min(area.3 - size.1).max(area.1);
+    (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_into;
+
+    const AREA: (i32, i32, i32, i32) = (0, 0, 1920, 1040);
+    const SIZE: (i32, i32) = (70, 70);
+
+    #[test]
+    fn dentro_da_area_nao_muda() {
+        assert_eq!(clamp_into((300, 200), SIZE, AREA), (300, 200));
+        assert_eq!(clamp_into((0, 0), SIZE, AREA), (0, 0));
+        assert_eq!(clamp_into((1850, 970), SIZE, AREA), (1850, 970));
+    }
+
+    #[test]
+    fn fora_a_esquerda_e_acima_vai_para_o_canto() {
+        assert_eq!(clamp_into((-5000, -5000), SIZE, AREA), (0, 0));
+    }
+
+    #[test]
+    fn fora_a_direita_e_abaixo_encosta_na_borda() {
+        assert_eq!(clamp_into((4000, 3000), SIZE, AREA), (1850, 970));
+    }
+
+    #[test]
+    fn parcialmente_fora_entra_so_o_necessario() {
+        assert_eq!(clamp_into((1900, 500), SIZE, AREA), (1850, 500));
+        assert_eq!(clamp_into((500, -20), SIZE, AREA), (500, 0));
+    }
+
+    #[test]
+    fn monitor_a_esquerda_com_coordenadas_negativas() {
+        let left_monitor = (-1920, 0, 0, 1040);
+        assert_eq!(clamp_into((-1000, 300), SIZE, left_monitor), (-1000, 300));
+        assert_eq!(clamp_into((-30, 300), SIZE, left_monitor), (-70, 300));
     }
 }
