@@ -12,6 +12,12 @@ fn main() {
     if window::already_running() {
         return;
     }
-    let config = config::Config::load();
-    window::run(app::App::new(config));
+    let (config, warning) = match config::Config::read() {
+        config::Loaded::Ok(cfg) => (cfg, None),
+        config::Loaded::Missing => (config::Config::default(), None),
+        config::Loaded::Invalid { backup } => {
+            (config::Config::default(), Some(config::invalid_message(backup.as_deref(), false)))
+        }
+    };
+    window::run(app::App::new(config), warning);
 }

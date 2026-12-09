@@ -9,6 +9,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::mpsc::{self, Receiver};
+use std::time::SystemTime;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -46,7 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout};
-use crate::config::{self, MAX_FOLDERS};
+use crate::config::{self, Config, Loaded, MAX_FOLDERS};
 use crate::{autostart, launcher};
 use crate::render::{Canvas, Fonts};
 
@@ -57,6 +58,7 @@ const WM_APP_BLUR: u32 = WM_APP + 1;
 const WM_APP_PICKED: u32 = WM_APP + 2;
 const WM_APP_DPI: u32 = WM_APP + 3;
 const WM_APP_MENU: u32 = WM_APP + 4;
+const WM_APP_WARN: u32 = WM_APP + 5;
 /// Comandos do menu do botão direito.
 const MENU_AUTOSTART: u32 = 1;
 const MENU_CONFIG: u32 = 2;
@@ -130,6 +132,10 @@ struct State {
     tracking_leave: bool,
     last_key: (Option<Target>, Option<usize>),
     picker: Option<Receiver<Option<PathBuf>>>,
+    /// Data do config.json no último salvamento ou leitura. Outra data = edição à mão.
+    config_mtime: Option<SystemTime>,
+    /// Aviso para mostrar numa caixa de mensagem, fora de qualquer handler.
+    pending_warning: Option<String>,
     /// Modo de teste (`QUICK_OPEN_EXPANDED`): o arco não recolhe ao perder o foco.
     keep_open: bool,
 }
@@ -251,6 +257,10 @@ impl State {
         if self.app.expanded == expanded {
             return;
         }
+        if expanded {
+            // Pega cores, ícones e pastas editados à mão desde a última vez.
+            self.reload_config_if_changed();
+        }
         let icon = self.icon_pos();
         self.app.expanded = expanded;
         if expanded {
@@ -292,11 +302,41 @@ impl State {
         }
     }
 
+    /// Grava o config.json e anota a data dele, para reconhecer o próprio salvamento.
+    fn save_config(&mut self) {
+        self.app.config.save();
+        self.config_mtime = config::modified();
+    }
+
+    /// Lê o config.json de novo se ele mudou desde o último salvamento, ou seja, se
+    /// alguém o editou à mão. Inválido: mantém o que está em memória e avisa.
+    fn reload_config_if_changed(&mut self) {
+        let now = config::modified();
+        if now.is_none() || now == self.config_mtime {
+            return;
+        }
+        self.config_mtime = now;
+        match Config::read() {
+            Loaded::Ok(cfg) => {
+                self.app.config = cfg;
+                let folders = &self.app.config.folders;
+                self.app.errors.retain(|p, _| folders.iter().any(|f| &f.path == p));
+            }
+            Loaded::Invalid { backup } => {
+                self.pending_warning = Some(config::invalid_message(backup.as_deref(), true));
+                unsafe { PostMessageW(self.hwnd, WM_APP_WARN, 0, 0) };
+            }
+            Loaded::Missing => {}
+        }
+    }
+
     /// Salva a posição do ícone (sempre a do modo mínimo), em pixels da tela.
     fn save_position(&mut self) {
+        // Uma edição à mão no config.json não pode ser apagada por este salvamento.
+        self.reload_config_if_changed();
         let icon = self.icon_pos();
         self.app.config.set_icon_pos_px(icon);
-        self.app.config.save();
+        self.save_config();
     }
 
     fn on_mouse_move(&mut self, p: (f32, f32), left_down: bool) {
@@ -376,7 +416,7 @@ impl State {
     fn end_reorder(&mut self, commit: bool) {
         if commit {
             if self.app.finish_reorder() {
-                self.app.config.save();
+                self.save_config();
             }
         } else {
             self.app.reorder = None;
@@ -436,7 +476,7 @@ impl State {
     /// Abre a pasta `idx` no VS Code. Deu certo: recolhe o arco. Deu erro: marca a
     /// bolinha de vermelho e abre o arco, para o erro aparecer (útil no atalho).
     fn open_folder(&mut self, idx: usize) {
-        let Some(folder) = self.app.config.folders.get(idx).cloned() else { return };
+        let Some(folder) = self.app.config.folders.get(idx).map(|f| f.path.clone()) else { return };
         match launcher::open_in_vscode(&folder) {
             Ok(()) => {
                 self.app.errors.remove(&folder);
@@ -458,6 +498,7 @@ impl State {
         if self.drag.is_some() || self.app.reorder.is_some() {
             return;
         }
+        self.reload_config_if_changed();
         if id == HOTKEY_ARC {
             let expand = !self.app.expanded;
             self.set_expanded(expand);
@@ -480,8 +521,8 @@ impl State {
             Target::Badge(i) => {
                 if let Some(BubbleKind::Folder(idx)) = self.app.bubble_kind(i) {
                     let removed = self.app.config.folders.remove(idx);
-                    self.app.errors.remove(&removed);
-                    self.app.config.save();
+                    self.app.errors.remove(&removed.path);
+                    self.save_config();
                     self.refresh_arc();
                 }
             }
@@ -511,7 +552,7 @@ impl State {
             && let Ok(Some(folder)) = rx.try_recv()
             && self.app.config.add_folder(folder)
         {
-            self.app.config.save();
+            self.save_config();
         }
         self.app.picking = false;
         self.refresh_arc();
@@ -521,6 +562,7 @@ impl State {
     /// Pastas soltas do Explorer no widget. Arquivos são ignorados, assim como
     /// pastas repetidas ou além do limite. Se algo entrou, o arco abre para mostrar.
     fn on_dropped(&mut self, paths: Vec<PathBuf>) {
+        self.reload_config_if_changed();
         let mut added = false;
         for path in paths.into_iter().filter(|p| p.is_dir()) {
             if self.app.config.add_folder(path) {
@@ -530,7 +572,7 @@ impl State {
         if !added {
             return;
         }
-        self.app.config.save();
+        self.save_config();
         // Só expande se conseguir o foco; sem ele, a perda de foco nunca chegaria
         // e o arco ficaria aberto.
         if !self.app.expanded && unsafe { SetForegroundWindow(self.hwnd) } != 0 {
@@ -685,13 +727,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     MENU_CONFIG => match config::config_path() {
                         Some(path) => {
                             if !path.exists() {
-                                (*ptr).app.config.save();
+                                (*ptr).save_config();
                             }
                             open_config(hwnd, &path);
                         }
                         None => show_error(hwnd, "Pasta de configuração não encontrada"),
                     },
                     _ => {}
+                }
+                0
+            }
+            WM_APP_WARN => {
+                // A caixa de mensagem roda um loop modal: o estado não fica emprestado.
+                if let Some(text) = (*ptr).pending_warning.take() {
+                    show_error(hwnd, &text);
                 }
                 0
             }
@@ -727,7 +776,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-pub fn run(app: App) {
+/// `warning`: aviso para mostrar logo ao abrir (config.json inválido).
+pub fn run(app: App, warning: Option<String>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinstance = GetModuleHandleW(null());
@@ -781,6 +831,8 @@ pub fn run(app: App) {
             tracking_leave: false,
             last_key: (None, None),
             picker: None,
+            config_mtime: config::modified(),
+            pending_warning: warning,
             keep_open: std::env::var_os("QUICK_OPEN_EXPANDED").is_some(),
         });
         let ptr = Box::into_raw(state);
@@ -792,6 +844,9 @@ pub fn run(app: App) {
             (*ptr).set_expanded(true);
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if (*ptr).pending_warning.is_some() {
+            PostMessageW(hwnd, WM_APP_WARN, 0, 0);
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

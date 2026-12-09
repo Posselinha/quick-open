@@ -2,6 +2,8 @@
 //!
 //! Todas as coordenadas são lógicas (pontos a 96 DPI); o `Canvas` aplica a escala do monitor.
 
+use std::cell::OnceCell;
+
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke,
@@ -21,22 +23,42 @@ impl Rgba {
 pub struct Fonts {
     pub ui: Option<FontVec>,
     pub mono: Option<FontVec>,
+    /// Segoe UI Symbol e Segoe UI Emoji, para os ícones das pastas. Carregadas só
+    /// quando um ícone pede, para não ocupar memória à toa.
+    extra: OnceCell<Vec<FontVec>>,
+}
+
+fn load_font(names: &[&str]) -> Option<FontVec> {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    names.iter().find_map(|n| {
+        std::fs::read(format!(r"{dir}\Fonts\{n}"))
+            .ok()
+            .and_then(|b| FontVec::try_from_vec(b).ok())
+    })
 }
 
 impl Fonts {
     pub fn load() -> Self {
-        let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let load = |names: &[&str]| {
-            names.iter().find_map(|n| {
-                std::fs::read(format!(r"{dir}\Fonts\{n}"))
-                    .ok()
-                    .and_then(|b| FontVec::try_from_vec(b).ok())
-            })
-        };
         Self {
-            ui: load(&["segoeui.ttf", "arial.ttf"]),
-            mono: load(&["consolab.ttf", "consola.ttf", "cour.ttf"]),
+            ui: load_font(&["segoeui.ttf", "arial.ttf"]),
+            mono: load_font(&["consolab.ttf", "consola.ttf", "cour.ttf"]),
+            extra: OnceCell::new(),
         }
+    }
+
+    /// Primeira fonte que tem todos os caracteres do texto: a Segoe UI e, se ela
+    /// não servir, a Segoe UI Symbol e a Segoe UI Emoji (desenhada em uma cor só).
+    pub fn covering(&self, text: &str) -> Option<&FontVec> {
+        let has_all = |f: &FontVec| text.chars().all(|c| f.glyph_id(c).0 != 0);
+        if let Some(ui) = self.ui.as_ref().filter(|f| has_all(f)) {
+            return Some(ui);
+        }
+        self.extra
+            .get_or_init(|| {
+                ["seguisym.ttf", "seguiemj.ttf"].iter().filter_map(|n| load_font(&[n])).collect()
+            })
+            .iter()
+            .find(|f| has_all(f))
     }
 }
 

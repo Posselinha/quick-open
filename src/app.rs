@@ -360,11 +360,30 @@ impl App {
 
             match g.kind {
                 BubbleKind::Folder(idx) => {
-                    let folder = &self.config.folders[idx];
+                    let entry = &self.config.folders[idx];
+                    let folder = &entry.path;
                     let error = self.errors.get(folder);
-                    let ring = if error.is_some() { ERROR_RED } else { VSCODE_BLUE };
+                    let ring = match (error, entry.rgb()) {
+                        (Some(_), _) => ERROR_RED,
+                        (None, Some((r, g, b))) => Rgba::rgb(r, g, b),
+                        (None, None) => VSCODE_BLUE,
+                    };
                     canvas.circle_stroke(g.c, SMALL_R - 1.0, ring, 2.0);
-                    canvas.text(fonts.ui.as_ref(), &initials(folder), 12.0, g.c, Align::Center, WHITE);
+                    // Ícone próprio (se alguma fonte do sistema o desenha) ou as iniciais.
+                    let icon = entry
+                        .icon
+                        .as_deref()
+                        .map(icon_text)
+                        .and_then(|t| fonts.covering(&t).map(|f| (t, f)));
+                    match icon {
+                        Some((text, font)) => {
+                            let size = if text.chars().count() == 1 { 19.0 } else { 12.0 };
+                            canvas.text(Some(font), &text, size, g.c, Align::Center, WHITE);
+                        }
+                        None => {
+                            canvas.text(fonts.ui.as_ref(), &initials(folder), 12.0, g.c, Align::Center, WHITE)
+                        }
+                    }
 
                     if is_near {
                         let text = match error {
@@ -455,6 +474,15 @@ pub fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// O ícone configurado, limitado a 2 caracteres visíveis. Seletores de variação
+/// (U+FE0F) e o "zero width joiner" não contam nem são desenhados.
+fn icon_text(icon: &str) -> String {
+    icon.chars()
+        .filter(|&c| c != '\u{FE0F}' && c != '\u{FE0E}' && c != '\u{200D}')
+        .take(2)
+        .collect()
 }
 
 /// Iniciais da pasta: "quick-open" → "QO", "projetos" → "PR".
@@ -587,7 +615,8 @@ mod tests {
         assert_eq!(geos[0].kind, BubbleKind::Folder(1));
         assert_eq!(geos[0].c, app.arc_point(0, n));
         assert!(app.finish_reorder());
-        assert_eq!(app.config.folders, ["C:\\p1", "C:\\p2", "C:\\p0"].map(PathBuf::from));
+        let paths: Vec<&Path> = app.config.folders.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(paths, ["C:\\p1", "C:\\p2", "C:\\p0"].map(Path::new));
         assert!(app.reorder.is_none());
     }
 
@@ -603,6 +632,14 @@ mod tests {
         // Nem com uma pasta só.
         let mut uma = app_com(1, Layout::default());
         assert!(!uma.start_reorder(0, uma.bubbles()[0].c));
+    }
+
+    #[test]
+    fn icone_limitado_a_dois_caracteres() {
+        assert_eq!(icon_text("🚀"), "🚀");
+        assert_eq!(icon_text("❤️"), "❤");
+        assert_eq!(icon_text("API"), "AP");
+        assert_eq!(icon_text("👨‍💻"), "👨💻");
     }
 
     #[test]
