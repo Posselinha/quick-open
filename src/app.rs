@@ -635,6 +635,15 @@ mod tests {
     }
 
     #[test]
+    fn simbolos_sugeridos_na_ajuda_tem_fonte() {
+        // Lê as fontes do Windows: só passa numa máquina Windows, como o resto.
+        let fonts = Fonts::load();
+        for s in ["★", "♥", "⚙", "✓", "☕", "⚡", "♫", "✎", "🚀", "🌱", "🔥", "QO"] {
+            assert!(fonts.covering(&icon_text(s)).is_some(), "sem fonte para {s}");
+        }
+    }
+
+    #[test]
     fn icone_limitado_a_dois_caracteres() {
         assert_eq!(icon_text("🚀"), "🚀");
         assert_eq!(icon_text("❤️"), "❤");

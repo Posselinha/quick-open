@@ -13,7 +13,11 @@ fn main() {
         return;
     }
     let (config, warning) = match config::Config::read() {
-        config::Loaded::Ok(cfg) => (cfg, None),
+        config::Loaded::Ok(cfg) => {
+            // Regrava ao abrir para o arquivo trazer a ajuda (`_ajuda`) da versão atual.
+            cfg.save();
+            (cfg, None)
+        }
         config::Loaded::Missing => (config::Config::default(), None),
         config::Loaded::Invalid { backup } => {
             (config::Config::default(), Some(config::invalid_message(backup.as_deref(), false)))

@@ -83,8 +83,45 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// Explicação do formato, gravada no topo do config.json. JSON não tem comentários,
+/// e o programa regrava o arquivo inteiro, então a ajuda vai como uma chave comum.
+#[derive(Serialize)]
+struct HelpDoc {
+    pastas: &'static str,
+    exemplo: Folder,
+    color: &'static str,
+    icon: &'static str,
+    obs: &'static str,
+}
+
+fn help_doc() -> HelpDoc {
+    HelpDoc {
+        pastas: "Cada pasta em \"folders\" pode ser só o caminho ou um objeto com cor e ícone opcionais, como o exemplo abaixo.",
+        exemplo: Folder {
+            path: PathBuf::from(r"C:\projetos\app"),
+            color: Some("#e8a33d".into()),
+            icon: Some("★".into()),
+        },
+        color: "Cor do contorno da bolinha, em #RRGGBB ou #RGB. Exemplos: #3ec46d verde, #e8a33d laranja, #c678dd roxo, #e06c75 vermelho, #56b6c2 ciano, #fff branco.",
+        icon: "Até 2 caracteres no lugar das iniciais. Letras (QO; API vira AP), símbolos (★ ♥ ⚙ ✓ ☕ ⚡ ♫ ✎) ou emoji (🚀 🌱 🔥, desenhados em uma cor só).",
+        obs: "Nos caminhos, cada barra vai dobrada, como no exemplo. Esta ajuda é regravada pelo programa: editá-la ou apagá-la não muda nada.",
+    }
+}
+
+/// Chave `_ajuda`: sempre gravada com `help_doc()` e ignorada na leitura.
+#[derive(Debug, Default, Clone)]
+struct Help;
+
+impl Serialize for Help {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        help_doc().serialize(s)
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(rename = "_ajuda", skip_deserializing)]
+    help: Help,
     #[serde(default)]
     pub folders: Vec<Folder>,
     /// Formato antigo: canto do ícone em pontos lógicos. Só é lido (para migrar).
@@ -301,5 +338,29 @@ mod tests {
         assert_eq!(parse_hex("azul"), None);
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("#ééé"), None);
+    }
+
+    #[test]
+    fn ajuda_vai_no_topo_e_e_ignorada_na_leitura() {
+        let mut cfg = Config::default();
+        cfg.add_folder(PathBuf::from(r"C:\a"));
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(json.trim_start().starts_with("{\n  \"_ajuda\": {"), "{json}");
+        // Lida de volta, inclusive editada pelo usuário, não atrapalha.
+        let editada = json.replace("#e8a33d laranja", "qualquer coisa");
+        assert_eq!(Config::parse(&editada).unwrap().folders, cfg.folders);
+        assert!(Config::parse(r#"{"_ajuda": 42, "folders": ["C:\\b"]}"#).is_some());
+    }
+
+    #[test]
+    fn exemplos_da_ajuda_sao_validos() {
+        for cor in ["#3ec46d", "#e8a33d", "#c678dd", "#e06c75", "#56b6c2", "#fff"] {
+            assert!(parse_hex(cor).is_some(), "{cor}");
+        }
+        // O exemplo, copiado da ajuda para "folders", é uma pasta válida.
+        let doc = serde_json::to_value(help_doc()).unwrap();
+        let exemplo: Folder = serde_json::from_value(doc["exemplo"].clone()).unwrap();
+        assert_eq!(exemplo.rgb(), Some((0xe8, 0xa3, 0x3d)));
+        assert_eq!(exemplo.path, PathBuf::from(r"C:\projetos\app"));
     }
 }

@@ -76,6 +76,8 @@ Cada pasta pode ser só o caminho ou um objeto com campos opcionais:
 - `color`: cor do contorno da bolinha, em `#RRGGBB` ou `#RGB`. Uma cor inválida é ignorada.
 - `icon`: até 2 caracteres no lugar das iniciais, como `★`, `API` ou um emoji. O emoji aparece em uma cor só, e um caractere que nenhuma fonte do Windows tenha é trocado pelas iniciais.
 
+O próprio arquivo traz esse resumo, com um exemplo e sugestões de cores e símbolos, na chave `_ajuda` do topo. JSON não aceita comentários, então a ajuda é uma chave comum: o programa a regrava e a ignora na leitura.
+
 Para editar, use **Abrir config.json** no menu do botão direito. O widget lê o arquivo de novo quando você abre o arco, usa um atalho ou move o ícone, então não precisa reiniciar.
 
 `pos_px` é o canto do ícone em pixels da tela, o que vale também com vários monitores em escalas diferentes. Se a posição ficar fora da tela (por exemplo, depois de desconectar um monitor), o ícone volta sozinho para a borda mais próxima. Se o arquivo não existir, o widget começa vazio. Se tiver um erro de JSON, o widget avisa, guarda uma cópia em `config.json.bak` e segue com as pastas que já tinha (ou vazio, se acabou de abrir).
