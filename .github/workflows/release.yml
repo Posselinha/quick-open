@@ -1,0 +1,52 @@
+# Publica uma release no GitHub com o .exe sempre que uma tag v* é enviada.
+#
+#   1. Suba o `version` no Cargo.toml (ex.: 0.2.0) e faça o commit.
+#   2. git tag v0.2.0
+#   3. git push origin main v0.2.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Conferir se a tag bate com a versão do Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            Write-Error "A tag ${{ github.ref_name }} não bate com a versão $version do Cargo.toml"
+            exit 1
+          }
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache do Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Preparar o executável
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/quick-open.exe "dist/quick-open-${{ github.ref_name }}-windows-x64.exe"
+
+      - name: Publicar a release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Quick Open ${{ github.ref_name }}
+          files: dist/*.exe
+          generate_release_notes: true

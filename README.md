@@ -4,6 +4,12 @@ Widget para Windows, escrito em Rust, que fica sempre por cima das outras janela
 
 O widget é um círculo azul pequeno. Ao clicar nele, as pastas aparecem como bolinhas em arco ao lado, e cada bolinha abre a sua pasta numa janela nova do VS Code.
 
+## Download
+
+Baixe o `.exe` da versão mais recente em [Releases](https://github.com/Posselinha/quick-open/releases/latest). Não precisa instalar: é só executar.
+
+Como o executável não tem assinatura digital, o Windows SmartScreen pode avisar na primeira vez. Clique em "Mais informações" e depois em "Executar assim mesmo".
+
 ## Uso
 
 | Ação | Como |
@@ -81,3 +87,16 @@ O widget não usa framework de interface. Ele desenha tudo em software e entrega
 | `src/render.rs` | Desenho: círculos e linhas com `tiny-skia`, texto com `ab_glyph` e a fonte Segoe UI |
 | `src/config.rs` | Leitura e gravação do `config.json` |
 | `src/launcher.rs` | Executa `code -n <pasta>` sem abrir console |
+
+## Publicar uma versão
+
+O workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila no Windows do GitHub e cria a release com o `.exe` sempre que uma tag `v*` é enviada:
+
+```powershell
+# 1. Suba o "version" no Cargo.toml (ex.: 0.2.0), compile e faça o commit
+# 2. Crie e envie a tag
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
+A tag precisa bater com a versão do `Cargo.toml`; se não bater, o workflow falha antes de publicar. As notas da release são geradas a partir dos commits.
