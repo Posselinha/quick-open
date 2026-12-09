@@ -20,6 +20,8 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 5 pastas, ou arraste a pasta do Explorer até o widget |
 | Remover pasta | Passe o mouse na bolinha e clique no **×** |
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
+| Abrir ou fechar o arco pelo teclado | **Ctrl+Alt+Shift+Q**, de qualquer programa |
+| Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **5**, na ordem do arco |
 | Fechar o programa | Botão direito no círculo azul |
 
 O arco também fecha sozinho quando você clica fora dele.

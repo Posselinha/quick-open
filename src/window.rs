@@ -27,7 +27,9 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -35,12 +37,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE,
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout};
+use crate::config::MAX_FOLDERS;
 use crate::launcher;
 use crate::render::{Canvas, Fonts};
 
@@ -50,6 +53,22 @@ const MK_LBUTTON: usize = 0x0001;
 const WM_APP_BLUR: u32 = WM_APP + 1;
 const WM_APP_PICKED: u32 = WM_APP + 2;
 const WM_APP_DPI: u32 = WM_APP + 3;
+/// Atalhos globais: Ctrl+Alt+Shift. Sem o Shift, Ctrl+Alt é o AltGr nos teclados
+/// ABNT2 e roubaria o "/" (AltGr+Q) e o ¹²³£¢ (AltGr+1…5) de todos os programas.
+const HOTKEY_MODS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+/// Id do atalho que abre e fecha o arco.
+const HOTKEY_ARC: i32 = 10;
+/// Id do atalho da primeira pasta; as outras seguem em sequência.
+const HOTKEY_FOLDER: i32 = 1;
+/// (id, tecla virtual): Ctrl+Alt+Shift+1…5 para as pastas e +Q para o arco.
+const HOTKEYS: &[(i32, u32)] = &[
+    (HOTKEY_FOLDER, b'1' as u32),
+    (HOTKEY_FOLDER + 1, b'2' as u32),
+    (HOTKEY_FOLDER + 2, b'3' as u32),
+    (HOTKEY_FOLDER + 3, b'4' as u32),
+    (HOTKEY_FOLDER + 4, b'5' as u32),
+    (HOTKEY_ARC, b'Q' as u32),
+];
 /// Movimento mínimo (em pontos) para um clique virar arrasto.
 const DRAG_THRESHOLD: f32 = 4.0;
 
@@ -406,6 +425,39 @@ impl State {
         }
     }
 
+    /// Abre a pasta `idx` no VS Code. Deu certo: recolhe o arco. Deu erro: marca a
+    /// bolinha de vermelho e abre o arco, para o erro aparecer (útil no atalho).
+    fn open_folder(&mut self, idx: usize) {
+        let Some(folder) = self.app.config.folders.get(idx).cloned() else { return };
+        match launcher::open_in_vscode(&folder) {
+            Ok(()) => {
+                self.app.errors.remove(&folder);
+                self.set_expanded(false);
+            }
+            Err(e) => {
+                self.app.errors.insert(folder, e);
+                if self.app.expanded {
+                    self.present();
+                } else {
+                    self.set_expanded(true);
+                }
+            }
+        }
+    }
+
+    /// Atalho global pressionado (ids em `HOTKEYS`).
+    fn on_hotkey(&mut self, id: i32) {
+        if self.drag.is_some() || self.app.reorder.is_some() {
+            return;
+        }
+        if id == HOTKEY_ARC {
+            let expand = !self.app.expanded;
+            self.set_expanded(expand);
+        } else if (HOTKEY_FOLDER..HOTKEY_FOLDER + MAX_FOLDERS as i32).contains(&id) {
+            self.open_folder((id - HOTKEY_FOLDER) as usize);
+        }
+    }
+
     fn activate(&mut self, target: Target) {
         match target {
             Target::Big => {
@@ -413,19 +465,7 @@ impl State {
                 self.set_expanded(expand);
             }
             Target::Bubble(i) => match self.app.bubble_kind(i) {
-                Some(BubbleKind::Folder(idx)) => {
-                    let folder = self.app.config.folders[idx].clone();
-                    match launcher::open_in_vscode(&folder) {
-                        Ok(()) => {
-                            self.app.errors.remove(&folder);
-                            self.set_expanded(false);
-                        }
-                        Err(e) => {
-                            self.app.errors.insert(folder, e);
-                            self.present();
-                        }
-                    }
-                }
+                Some(BubbleKind::Folder(idx)) => self.open_folder(idx),
                 Some(BubbleKind::Add) => self.start_picking(),
                 None => {}
             },
@@ -503,6 +543,9 @@ impl State {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_DESTROY {
+            for &(id, _) in HOTKEYS {
+                UnregisterHotKey(hwnd, id);
+            }
             PostQuitMessage(0);
             return 0;
         }
@@ -573,6 +616,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 0
             }
+            WM_HOTKEY => {
+                (*ptr).on_hotkey(wp as i32);
+                0
+            }
             WM_DROPFILES => {
                 let paths = dropped_paths(wp as HDROP);
                 (*ptr).on_dropped(paths);
@@ -636,6 +683,13 @@ pub fn run(app: App) {
         }
         // Aceita pastas arrastadas do Explorer (WM_DROPFILES).
         DragAcceptFiles(hwnd, 1);
+        // Atalhos globais. Se outro programa já usa uma combinação, ela fica sem
+        // efeito aqui e as outras continuam valendo.
+        for &(id, vk) in HOTKEYS {
+            if RegisterHotKey(hwnd, id, HOTKEY_MODS, vk) == 0 {
+                eprintln!("atalho Ctrl+Alt+Shift+{} indisponível", char::from_u32(vk).unwrap_or('?'));
+            }
+        }
 
         let state = Box::new(State {
             app,
