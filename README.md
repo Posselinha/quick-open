@@ -17,7 +17,7 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Abrir ou fechar o arco de pastas | Clique no círculo azul |
 | Mover o widget | Arraste o círculo azul |
 | Abrir uma pasta no VS Code | Clique na bolinha dela; o nome aparece ao passar o mouse |
-| Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 5 pastas |
+| Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 5 pastas, ou arraste a pasta do Explorer até o widget |
 | Remover pasta | Passe o mouse na bolinha e clique no **×** |
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
 | Fechar o programa | Botão direito no círculo azul |

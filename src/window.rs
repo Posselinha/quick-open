@@ -3,7 +3,9 @@
 //! Pixels transparentes não aparecem e deixam o clique passar para o que está atrás.
 //! O desenho vem de `App::draw` em software; aqui ficam a janela, o mouse e o arrasto.
 
+use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::mpsc::{self, Receiver};
@@ -19,6 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
@@ -32,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE,
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -467,6 +470,28 @@ impl State {
         unsafe { SetForegroundWindow(self.hwnd) };
     }
 
+    /// Pastas soltas do Explorer no widget. Arquivos são ignorados, assim como
+    /// pastas repetidas ou além do limite. Se algo entrou, o arco abre para mostrar.
+    fn on_dropped(&mut self, paths: Vec<PathBuf>) {
+        let mut added = false;
+        for path in paths.into_iter().filter(|p| p.is_dir()) {
+            if self.app.config.add_folder(path) {
+                added = true;
+            }
+        }
+        if !added {
+            return;
+        }
+        self.app.config.save();
+        // Só expande se conseguir o foco; sem ele, a perda de foco nunca chegaria
+        // e o arco ficaria aberto.
+        if !self.app.expanded && unsafe { SetForegroundWindow(self.hwnd) } != 0 {
+            self.set_expanded(true);
+        } else {
+            self.refresh_arc();
+        }
+    }
+
     fn on_right_up(&mut self, p: (f32, f32)) {
         if self.app.hit(p) == Some(Target::Big) {
             self.save_position();
@@ -548,6 +573,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 0
             }
+            WM_DROPFILES => {
+                let paths = dropped_paths(wp as HDROP);
+                (*ptr).on_dropped(paths);
+                0
+            }
             WM_APP_PICKED => {
                 (*ptr).on_picked();
                 0
@@ -604,6 +634,8 @@ pub fn run(app: App) {
         if hwnd.is_null() {
             return;
         }
+        // Aceita pastas arrastadas do Explorer (WM_DROPFILES).
+        DragAcceptFiles(hwnd, 1);
 
         let state = Box::new(State {
             app,
@@ -635,6 +667,24 @@ pub fn run(app: App) {
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(ptr));
+    }
+}
+
+/// Caminhos de um `WM_DROPFILES`. Libera o `HDROP` no fim.
+fn dropped_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+            if got > 0 {
+                paths.push(PathBuf::from(OsString::from_wide(&buf[..got as usize])));
+            }
+        }
+        DragFinish(hdrop);
+        paths
     }
 }
 
