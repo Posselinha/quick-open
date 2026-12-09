@@ -69,11 +69,11 @@ As pastas e a posição do ícone ficam em `%APPDATA%\quick-open\config\config.j
 ```json
 {
   "folders": ["C:\\projetos\\meu-app", "C:\\projetos\\outro"],
-  "pos": [232.8, 223.2]
+  "pos_px": [291, 279]
 }
 ```
 
-A posição está em pontos lógicos (pixels a 100% de escala). Se o arquivo não existir ou estiver inválido, o widget começa vazio.
+`pos_px` é o canto do ícone em pixels da tela, o que vale também com vários monitores em escalas diferentes. Se a posição ficar fora da tela (por exemplo, depois de desconectar um monitor), o ícone volta sozinho para a borda mais próxima. Se o arquivo não existir ou estiver inválido, o widget começa vazio.
 
 ## Como funciona
 

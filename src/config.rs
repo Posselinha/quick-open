@@ -10,8 +10,13 @@ pub const MAX_FOLDERS: usize = 5;
 pub struct Config {
     #[serde(default)]
     pub folders: Vec<PathBuf>,
-    #[serde(default)]
+    /// Formato antigo: canto do ícone em pontos lógicos. Só é lido (para migrar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 2]>,
+    /// Canto do ícone em pixels da tela virtual. Em pixels, e não em pontos, porque
+    /// com monitores de escalas diferentes os pontos lógicos não identificam um lugar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos_px: Option<[i32; 2]>,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -48,6 +53,19 @@ impl Config {
         }
     }
 
+    /// Posição salva do ícone em pixels. `legacy_scale` converte o formato antigo
+    /// (pontos lógicos), que era salvo com a escala do monitor principal.
+    pub fn icon_pos_px(&self, legacy_scale: f32) -> Option<(i32, i32)> {
+        self.pos_px.map(|[x, y]| (x, y)).or_else(|| {
+            self.pos.map(|[x, y]| ((x * legacy_scale).round() as i32, (y * legacy_scale).round() as i32))
+        })
+    }
+
+    pub fn set_icon_pos_px(&mut self, pos: (i32, i32)) {
+        self.pos_px = Some([pos.0, pos.1]);
+        self.pos = None;
+    }
+
     /// Adiciona uma pasta, ignorando duplicadas e respeitando o limite.
     pub fn add_folder(&mut self, folder: PathBuf) -> bool {
         if self.folders.len() >= MAX_FOLDERS || self.folders.contains(&folder) {
@@ -70,6 +88,21 @@ mod tests {
             assert_eq!(cfg.folders, vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]);
             assert_eq!(cfg.pos, Some([10.0, 20.0]));
         }
+    }
+
+    #[test]
+    fn posicao_em_pixels_tem_prioridade_e_migra_a_antiga() {
+        let antiga = Config::parse(r#"{"pos":[100.0,200.0]}"#).unwrap();
+        assert_eq!(antiga.icon_pos_px(1.25), Some((125, 250)));
+
+        let nova = Config::parse(r#"{"pos":[100.0,200.0],"pos_px":[2500,300]}"#).unwrap();
+        assert_eq!(nova.icon_pos_px(1.25), Some((2500, 300)));
+
+        let mut cfg = antiga;
+        cfg.set_icon_pos_px((-1800, 40));
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""pos_px":[-1800,40]"#));
+        assert!(!json.contains(r#""pos":"#), "o formato antigo não deve ser gravado: {json}");
     }
 
     #[test]

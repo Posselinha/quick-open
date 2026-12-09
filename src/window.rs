@@ -45,6 +45,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const MK_LBUTTON: usize = 0x0001;
 const WM_APP_BLUR: u32 = WM_APP + 1;
 const WM_APP_PICKED: u32 = WM_APP + 2;
+const WM_APP_DPI: u32 = WM_APP + 3;
 /// Movimento mínimo (em pontos) para um clique virar arrasto.
 const DRAG_THRESHOLD: f32 = 4.0;
 
@@ -63,9 +64,25 @@ pub fn already_running() -> bool {
     }
 }
 
+/// Arrasto em andamento: onde o cursor "pegou" a janela, em pontos lógicos a partir
+/// do canto dela. Em pontos (e não pixels) para o cursor continuar no mesmo ponto do
+/// círculo quando o arrasto passa para um monitor de outra escala.
 struct Drag {
-    cursor: POINT,
-    window: (i32, i32),
+    grab: (f32, f32),
+}
+
+/// Canto da janela para o cursor ficar no ponto de pega, na escala atual.
+fn drag_window_pos(cursor: (i32, i32), grab: (f32, f32), scale: f32) -> (i32, i32) {
+    (
+        cursor.0 - (grab.0 * scale).round() as i32,
+        cursor.1 - (grab.1 * scale).round() as i32,
+    )
+}
+
+fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
 }
 
 struct State {
@@ -244,10 +261,10 @@ impl State {
         }
     }
 
-    /// Salva a posição do ícone (sempre a do modo mínimo), em pontos lógicos.
+    /// Salva a posição do ícone (sempre a do modo mínimo), em pixels da tela.
     fn save_position(&mut self) {
-        let (x, y) = self.icon_pos();
-        self.app.config.pos = Some([x as f32 / self.scale, y as f32 / self.scale]);
+        let icon = self.icon_pos();
+        self.app.config.set_icon_pos_px(icon);
         self.app.config.save();
     }
 
@@ -268,12 +285,7 @@ impl State {
                 self.end_drag();
                 return;
             }
-            let mut cur = POINT { x: 0, y: 0 };
-            unsafe { GetCursorPos(&mut cur) };
-            self.pos = (
-                drag.window.0 + cur.x - drag.cursor.x,
-                drag.window.1 + cur.y - drag.cursor.y,
-            );
+            self.pos = drag_window_pos(cursor_pos(), drag.grab, self.scale);
             unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -293,9 +305,12 @@ impl State {
             && left_down
             && ((p.0 - start.0).powi(2) + (p.1 - start.1).powi(2)).sqrt() > DRAG_THRESHOLD
         {
-            let mut cursor = POINT { x: 0, y: 0 };
-            unsafe { GetCursorPos(&mut cursor) };
-            self.drag = Some(Drag { cursor, window: self.pos });
+            let cursor = cursor_pos();
+            let grab = (
+                (cursor.0 - self.pos.0) as f32 / self.scale,
+                (cursor.1 - self.pos.1) as f32 / self.scale,
+            );
+            self.drag = Some(Drag { grab });
             self.press = None;
         }
         self.redraw_if_changed();
@@ -303,7 +318,29 @@ impl State {
 
     fn end_drag(&mut self) {
         self.drag = None;
+        if self.app.expanded {
+            // O arco pode ter ido para perto de outra borda: recalcula lado e giro.
+            let icon = self.icon_pos();
+            self.relayout(icon);
+            self.present();
+        }
         self.save_position();
+    }
+
+    /// A escala mudou (o widget foi para um monitor com outro DPI, ou a escala do
+    /// Windows foi alterada). Mantém o ícone no lugar, ou sob o cursor se estiver
+    /// sendo arrastado, e redesenha no tamanho novo.
+    fn on_dpi_changed(&mut self, dpi: u32) {
+        let icon = self.icon_pos();
+        self.scale = dpi as f32 / 96.0;
+        if let Some(drag) = &self.drag {
+            self.pos = drag_window_pos(cursor_pos(), drag.grab, self.scale);
+        } else if self.app.expanded {
+            self.relayout(icon);
+        } else {
+            self.set_icon_pos(icon);
+        }
+        self.present();
     }
 
     fn on_left_down(&mut self, p: (f32, f32)) {
@@ -465,11 +502,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DPICHANGED => {
-                let s = &mut *ptr;
-                s.scale = (wp & 0xFFFF) as f32 / 96.0;
-                let r = &*(lp as *const RECT);
-                s.pos = (r.left, r.top);
-                s.present();
+                // Chega de forma síncrona durante o SetWindowPos do arrasto, com o
+                // estado em uso: trata depois.
+                PostMessageW(hwnd, WM_APP_DPI, wp & 0xFFFF, 0);
+                0
+            }
+            WM_APP_DPI => {
+                (*ptr).on_dpi_changed(wp as u32);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -490,11 +529,7 @@ pub fn run(app: App) {
         RegisterClassW(&wc);
 
         let sys_scale = GetDpiForSystem() as f32 / 96.0;
-        let pos = app
-            .config
-            .pos
-            .map(|[x, y]| ((x * sys_scale).round() as i32, (y * sys_scale).round() as i32))
-            .unwrap_or((100, 100));
+        let pos = app.config.icon_pos_px(sys_scale).unwrap_or((100, 100));
 
         let title = wide("Quick Open");
         let hwnd = CreateWindowExW(
@@ -558,7 +593,18 @@ fn clamp_into(pos: (i32, i32), size: (i32, i32), area: (i32, i32, i32, i32)) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_into;
+    use super::{clamp_into, drag_window_pos};
+
+    #[test]
+    fn arrasto_mantem_o_ponto_de_pega_ao_mudar_de_escala() {
+        // Pegou a 125% com o cursor 35 px dentro (28 pt = centro do ícone).
+        let grab = (28.0, 28.0);
+        assert_eq!(drag_window_pos((1000, 500), grab, 1.25), (965, 465));
+        // Passou para um monitor a 150%: o cursor continua no centro (42 px dentro).
+        assert_eq!(drag_window_pos((2100, 500), grab, 1.5), (2058, 458));
+        // E a 100%, num monitor à esquerda (coordenadas negativas).
+        assert_eq!(drag_window_pos((-300, 200), grab, 1.0), (-328, 172));
+    }
 
     const AREA: (i32, i32, i32, i32) = (0, 0, 1920, 1040);
     const SIZE: (i32, i32) = (70, 70);
