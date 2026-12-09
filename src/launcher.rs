@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::is_workspace;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -54,16 +56,30 @@ impl Opener {
     }
 }
 
-fn check_dir(folder: &Path) -> Result<(), String> {
-    if folder.is_dir() { Ok(()) } else { Err("A pasta não existe mais".into()) }
+/// O item ainda existe? Pasta tem de ser pasta; workspace tem de ser arquivo.
+fn check_target(path: &Path) -> Result<(), String> {
+    if is_workspace(path) {
+        if path.is_file() { Ok(()) } else { Err("O arquivo não existe mais".into()) }
+    } else if path.is_dir() {
+        Ok(())
+    } else {
+        Err("A pasta não existe mais".into())
+    }
 }
 
-/// Abre a pasta numa janela do Explorer.
-pub fn open_in_explorer(folder: &Path) -> Result<(), String> {
-    check_dir(folder)?;
-    Command::new("explorer.exe")
-        .arg(folder)
-        .spawn()
+/// Abre a pasta numa janela do Explorer. Num workspace, abre a pasta dele com o
+/// arquivo selecionado.
+pub fn open_in_explorer(path: &Path) -> Result<(), String> {
+    check_target(path)?;
+    let mut cmd = Command::new("explorer.exe");
+    if is_workspace(path) {
+        // O Explorer quer `/select,"caminho"` num argumento só, com as aspas só no caminho.
+        #[cfg(windows)]
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+    } else {
+        cmd.arg(path);
+    }
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Não foi possível abrir o Explorer: {e}"))
 }
@@ -74,8 +90,10 @@ pub fn open_in_explorer(folder: &Path) -> Result<(), String> {
 /// Vai pelo `ShellExecuteW` com a pasta como diretório inicial, e não pelo `Command`:
 /// assim o terminal ganha um console próprio em vez de herdar os handles do processo
 /// pai, e o caminho não passa por regras de aspas.
-pub fn open_terminal(folder: &Path) -> Result<(), String> {
-    check_dir(folder)?;
+/// Num workspace, o terminal abre na pasta onde está o arquivo.
+pub fn open_terminal(path: &Path) -> Result<(), String> {
+    check_target(path)?;
+    let folder = if is_workspace(path) { path.parent().unwrap_or(path) } else { path };
     if shell_execute("wt.exe", "-d .", folder).is_ok() {
         return Ok(());
     }
@@ -105,11 +123,9 @@ fn shell_execute(file: &str, params: &str, dir: &Path) -> Result<(), u32> {
     }
 }
 
-/// Abre a pasta em uma nova janela do VS Code.
+/// Abre a pasta (ou o workspace) em uma nova janela do VS Code.
 pub fn open_in_vscode(folder: &Path) -> Result<(), String> {
-    if !folder.is_dir() {
-        return Err("A pasta não existe mais".into());
-    }
+    check_target(folder)?;
     let mut cmd = Command::new(code_command());
     cmd.arg("-n").arg(folder);
     #[cfg(windows)]
@@ -137,6 +153,34 @@ mod tests {
         for o in [Opener::VsCode, Opener::Explorer, Opener::Terminal] {
             assert_eq!(o.open(p), Err("A pasta não existe mais".into()));
         }
+    }
+
+    #[test]
+    fn workspace_precisa_ser_um_arquivo_existente() {
+        let dir = std::env::temp_dir().join("quick-open-teste-ws");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("Projeto.Code-Workspace");
+        std::fs::write(&ws, "{}").unwrap();
+        assert_eq!(check_target(&ws), Ok(()));
+        assert_eq!(check_target(&dir.join("sumiu.code-workspace")), Err("O arquivo não existe mais".into()));
+        // Uma pasta com nome de workspace continua sendo tratada como arquivo.
+        let falso = dir.join("pasta.code-workspace");
+        std::fs::create_dir_all(&falso).unwrap();
+        assert!(check_target(&falso).is_err());
+        assert_eq!(check_target(&dir), Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Abre o Explorer de verdade com um workspace selecionado:
+    /// `cargo test -- --ignored abre_explorer_com_workspace`.
+    #[test]
+    #[ignore]
+    fn abre_explorer_com_workspace() {
+        let dir = std::env::temp_dir().join("quick-open teste & explorer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("Meu App.code-workspace");
+        std::fs::write(&ws, "{}").unwrap();
+        open_in_explorer(&ws).unwrap();
     }
 
     /// Abre uma janela de terminal de verdade: `cargo test -- --ignored abre_terminal`.

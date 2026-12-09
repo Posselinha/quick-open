@@ -73,6 +73,11 @@ impl Folder {
     }
 }
 
+/// É um arquivo de workspace do VS Code (`.code-workspace`), e não uma pasta?
+pub fn is_workspace(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("code-workspace"))
+}
+
 fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     let h = s.trim().trim_start_matches('#');
     if !h.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -100,7 +105,7 @@ struct HelpDoc {
 
 fn help_doc() -> HelpDoc {
     HelpDoc {
-        pastas: "Cada pasta em \"folders\" pode ser só o caminho ou um objeto com cor e ícone opcionais, como o exemplo abaixo.",
+        pastas: "Cada item em \"folders\" é uma pasta ou um arquivo .code-workspace, e pode ser só o caminho ou um objeto com cor e ícone opcionais, como o exemplo abaixo.",
         exemplo: Folder {
             path: PathBuf::from(r"C:\projetos\app"),
             color: Some("#e8a33d".into()),

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 
-use crate::config::{ARC_SLOTS, Config, MAX_FOLDERS};
+use crate::config::{ARC_SLOTS, Config, MAX_FOLDERS, is_workspace};
 use crate::render::{Align, Canvas, Fonts, Rgba, measure};
 
 /// Janela no modo mínimo (só o círculo grande).
@@ -406,8 +406,8 @@ impl App {
 
                     if is_near {
                         let text = match error {
-                            Some(e) => format!("{}: {e}", folder_name(folder)),
-                            None => folder_name(folder),
+                            Some(e) => format!("{}: {e}", display_name(folder)),
+                            None => display_name(folder),
                         };
                         label = Some((g.c, text, error.is_some()));
                     }
@@ -500,10 +500,17 @@ fn truncate(font: &ab_glyph::FontVec, text: &str, size: f32, max_w: f32) -> Stri
     "…".into()
 }
 
+/// Nome curto: o da pasta, ou o do workspace sem o ".code-workspace".
 pub fn folder_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+    let name = if is_workspace(path) { path.file_stem() } else { path.file_name() };
+    name.map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Nome para o rótulo e os menus: workspaces ganham "(workspace)".
+pub fn display_name(path: &Path) -> String {
+    let name = folder_name(path);
+    if is_workspace(path) { format!("{name} (workspace)") } else { name }
 }
 
 /// O ícone configurado, limitado a 2 caracteres visíveis. Seletores de variação
@@ -724,6 +731,16 @@ mod tests {
         assert_eq!(icon_text("❤️"), "❤");
         assert_eq!(icon_text("API"), "AP");
         assert_eq!(icon_text("👨‍💻"), "👨💻");
+    }
+
+    #[test]
+    fn nome_de_workspace_sem_extensao() {
+        let ws = Path::new(r"C:\proj\Meu App.code-workspace");
+        assert_eq!(folder_name(ws), "Meu App");
+        assert_eq!(display_name(ws), "Meu App (workspace)");
+        assert_eq!(initials(ws), "MA");
+        let pasta = Path::new(r"C:\proj\meu.app");
+        assert_eq!(display_name(pasta), "meu.app");
     }
 
     #[test]

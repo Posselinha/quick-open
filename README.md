@@ -17,9 +17,10 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Abrir ou fechar o arco de pastas | Clique no círculo azul |
 | Mover o widget | Arraste o círculo azul |
 | Abrir uma pasta no VS Code | Clique na bolinha dela; o nome aparece ao passar o mouse |
-| Abrir a pasta no Explorer | **Shift**+clique na bolinha (ou no item do menu **…**) |
-| Abrir um terminal na pasta | **Ctrl**+clique: o Windows Terminal, se estiver instalado, ou o PowerShell |
+| Abrir a pasta no Explorer | **Shift**+clique na bolinha (ou no item do menu **…**). Num workspace, abre a pasta dele com o arquivo selecionado |
+| Abrir um terminal na pasta | **Ctrl**+clique: o Windows Terminal, se estiver instalado, ou o PowerShell. Num workspace, abre na pasta onde está o arquivo |
 | Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 20 pastas, ou arraste a pasta do Explorer até o widget |
+| Adicionar workspace do VS Code | Botão direito no **+** → **Adicionar workspace (.code-workspace)…**, ou arraste o arquivo `.code-workspace` do Explorer até o widget |
 | Ver as pastas além da 5ª | Com mais de 5 pastas, a 5ª posição do arco vira **…**: clique para abrir uma delas ou remover pelo submenu **Remover** |
 | Remover pasta | Passe o mouse na bolinha e clique no **×** |
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
@@ -75,7 +76,7 @@ As pastas e a posição do ícone ficam em `%APPDATA%\quick-open\config\config.j
 }
 ```
 
-Cada pasta pode ser só o caminho ou um objeto com campos opcionais:
+Cada item pode ser uma pasta ou um arquivo `.code-workspace` (o rótulo mostra "(workspace)"), e pode ser só o caminho ou um objeto com campos opcionais:
 - `color`: cor do contorno da bolinha, em `#RRGGBB` ou `#RGB`. Uma cor inválida é ignorada.
 - `icon`: até 2 caracteres no lugar das iniciais, como `★`, `API` ou um emoji. O emoji aparece em uma cor só, e um caractere que nenhuma fonte do Windows tenha é trocado pelas iniciais.
 

@@ -47,8 +47,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout, folder_name};
-use crate::config::{self, Config, Loaded};
+use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout, display_name};
+use crate::config::{self, Config, Loaded, is_workspace};
 use crate::autostart;
 use crate::launcher::Opener;
 use crate::render::{Canvas, Fonts};
@@ -71,6 +71,17 @@ const MENU_QUIT: u32 = 3;
 const MENU_OPEN: u32 = 100;
 const MENU_REMOVE: u32 = 200;
 const WM_APP_MORE: u32 = WM_APP + 6;
+const WM_APP_ADD_MENU: u32 = WM_APP + 7;
+/// Comandos do menu do botão direito no "+".
+const MENU_ADD_FOLDER: u32 = 1;
+const MENU_ADD_WORKSPACE: u32 = 2;
+
+/// O que o seletor do "+" escolhe.
+#[derive(Clone, Copy, PartialEq)]
+enum PickKind {
+    Folder,
+    Workspace,
+}
 /// Atalhos globais: Ctrl+Alt+Shift. Sem o Shift, Ctrl+Alt é o AltGr nos teclados
 /// ABNT2 e roubaria o "/" (AltGr+Q) e o ¹²³£¢ (AltGr+1…5) de todos os programas.
 const HOTKEY_MODS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
@@ -531,7 +542,7 @@ impl State {
             }
             Target::Bubble(i) => match self.app.bubble_kind(i) {
                 Some(BubbleKind::Folder(idx)) => self.open_folder(idx, opener),
-                Some(BubbleKind::Add) => self.start_picking(),
+                Some(BubbleKind::Add) => self.start_picking(PickKind::Folder),
                 // O menu roda um loop modal: abre depois, fora deste handler.
                 Some(BubbleKind::More) => unsafe {
                     PostMessageW(self.hwnd, WM_APP_MORE, 0, 0);
@@ -562,7 +573,7 @@ impl State {
             .overflow()
             .map(|idx| {
                 let path = self.app.config.folders[idx].path.clone();
-                let mut text = menu_escape(&folder_name(&path));
+                let mut text = menu_escape(&display_name(&path));
                 if let Some(e) = self.app.errors.get(&path) {
                     text += &format!(" ({})", menu_escape(e));
                 }
@@ -575,7 +586,7 @@ impl State {
             .collect()
     }
 
-    fn start_picking(&mut self) {
+    fn start_picking(&mut self, kind: PickKind) {
         if self.app.picking {
             return;
         }
@@ -584,9 +595,15 @@ impl State {
         self.picker = Some(rx);
         let hwnd = self.hwnd as isize;
         std::thread::spawn(move || {
-            let folder = rfd::FileDialog::new()
-                .set_title("Escolha uma pasta para o Quick Open")
-                .pick_folder();
+            let folder = match kind {
+                PickKind::Folder => rfd::FileDialog::new()
+                    .set_title("Escolha uma pasta para o Quick Open")
+                    .pick_folder(),
+                PickKind::Workspace => rfd::FileDialog::new()
+                    .set_title("Escolha um workspace do VS Code para o Quick Open")
+                    .add_filter("Workspace do VS Code", &["code-workspace"])
+                    .pick_file(),
+            };
             let _ = tx.send(folder);
             unsafe { PostMessageW(hwnd as HWND, WM_APP_PICKED, 0, 0) };
         });
@@ -610,7 +627,8 @@ impl State {
     fn on_dropped(&mut self, paths: Vec<PathBuf>) {
         self.reload_config_if_changed();
         let mut added = false;
-        for path in paths.into_iter().filter(|p| p.is_dir()) {
+        let accepted = |p: &PathBuf| p.is_dir() || (p.is_file() && is_workspace(p));
+        for path in paths.into_iter().filter(accepted) {
             if self.app.config.add_folder(path) {
                 added = true;
             }
@@ -629,11 +647,19 @@ impl State {
     }
 
     fn on_right_up(&mut self, p: (f32, f32)) {
-        if self.app.hit(p) == Some(Target::Big) && self.drag.is_none() && self.app.reorder.is_none() {
-            // O menu roda um loop modal que despacha outras mensagens: abre depois,
-            // fora deste handler e sem o estado emprestado.
-            unsafe { PostMessageW(self.hwnd, WM_APP_MENU, 0, 0) };
+        if self.drag.is_some() || self.app.reorder.is_some() {
+            return;
         }
+        // Os menus rodam um loop modal que despacha outras mensagens: abrem depois,
+        // fora deste handler e sem o estado emprestado.
+        let msg = match self.app.hit(p) {
+            Some(Target::Big) => WM_APP_MENU,
+            Some(Target::Bubble(i)) if self.app.bubble_kind(i) == Some(BubbleKind::Add) && !self.app.picking => {
+                WM_APP_ADD_MENU
+            }
+            _ => return,
+        };
+        unsafe { PostMessageW(self.hwnd, msg, 0, 0) };
     }
 
     fn quit(&mut self) {
@@ -662,6 +688,21 @@ fn track_menu(hwnd: HWND, autostart_on: bool) -> u32 {
     }
 }
 
+/// Menu do botão direito no "+": adicionar pasta ou workspace. Não toca no estado.
+fn track_add_menu(hwnd: HWND) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        let folder = wide("Adicionar pasta…");
+        let workspace = wide("Adicionar workspace (.code-workspace)…");
+        AppendMenuW(menu, MF_STRING, MENU_ADD_FOLDER as usize, folder.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_ADD_WORKSPACE as usize, workspace.as_ptr());
+        popup_at_cursor(hwnd, menu)
+    }
+}
+
 /// Uma pasta do menu do "…": caminho (para achá-la de novo depois do menu) e texto.
 struct MoreItem {
     path: PathBuf,
@@ -681,7 +722,7 @@ fn track_more_menu(hwnd: HWND, items: &[MoreItem]) -> u32 {
         // As strings precisam viver até o menu fechar.
         let texts: Vec<Vec<u16>> = items.iter().map(|it| wide(&it.text)).collect();
         let names: Vec<Vec<u16>> =
-            items.iter().map(|it| wide(&menu_escape(&folder_name(&it.path)))).collect();
+            items.iter().map(|it| wide(&menu_escape(&display_name(&it.path)))).collect();
         for (i, (text, name)) in texts.iter().zip(&names).enumerate() {
             AppendMenuW(menu, MF_STRING, (MENU_OPEN + i as u32) as usize, text.as_ptr());
             AppendMenuW(remove, MF_STRING, (MENU_REMOVE + i as u32) as usize, name.as_ptr());
@@ -824,6 +865,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     },
                     _ => {}
                 }
+                0
+            }
+            WM_APP_ADD_MENU => {
+                let kind = match track_add_menu(hwnd) {
+                    MENU_ADD_FOLDER => PickKind::Folder,
+                    MENU_ADD_WORKSPACE => PickKind::Workspace,
+                    _ => return 0,
+                };
+                (*ptr).start_picking(kind);
                 0
             }
             WM_APP_MORE => {
