@@ -17,6 +17,8 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Abrir ou fechar o arco de pastas | Clique no círculo azul |
 | Mover o widget | Arraste o círculo azul |
 | Abrir uma pasta no VS Code | Clique na bolinha dela; o nome aparece ao passar o mouse |
+| Abrir a pasta no Explorer | **Shift**+clique na bolinha (ou no item do menu **…**) |
+| Abrir um terminal na pasta | **Ctrl**+clique: o Windows Terminal, se estiver instalado, ou o PowerShell |
 | Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 20 pastas, ou arraste a pasta do Explorer até o widget |
 | Ver as pastas além da 5ª | Com mais de 5 pastas, a 5ª posição do arco vira **…**: clique para abrir uma delas ou remover pelo submenu **Remover** |
 | Remover pasta | Passe o mouse na bolinha e clique no **×** |

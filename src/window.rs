@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_ESCAPE,
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_POPUP,
@@ -49,12 +49,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout, folder_name};
 use crate::config::{self, Config, Loaded};
-use crate::{autostart, launcher};
+use crate::autostart;
+use crate::launcher::Opener;
 use crate::render::{Canvas, Fonts};
 
 // Constantes que o windows-sys espalha por outros módulos.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MK_LBUTTON: usize = 0x0001;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
 const WM_APP_BLUR: u32 = WM_APP + 1;
 const WM_APP_PICKED: u32 = WM_APP + 2;
 const WM_APP_DPI: u32 = WM_APP + 3;
@@ -467,7 +470,8 @@ impl State {
         self.press = Some((p, self.app.hit(p)));
     }
 
-    fn on_left_up(&mut self, p: (f32, f32)) {
+    /// `opener`: com o que abrir uma pasta clicada (Shift: Explorer, Ctrl: terminal).
+    fn on_left_up(&mut self, p: (f32, f32), opener: Opener) {
         unsafe { ReleaseCapture() };
         if self.drag.is_some() {
             self.end_drag();
@@ -480,15 +484,16 @@ impl State {
         let Some((_, pressed)) = self.press.take() else { return };
         let target = self.app.hit(p);
         if target.is_some() && target == pressed {
-            self.activate(target.unwrap());
+            self.activate(target.unwrap(), opener);
         }
     }
 
-    /// Abre a pasta `idx` no VS Code. Deu certo: recolhe o arco. Deu erro: marca a
-    /// bolinha de vermelho e abre o arco, para o erro aparecer (útil no atalho).
-    fn open_folder(&mut self, idx: usize) {
+    /// Abre a pasta `idx` no VS Code, no Explorer ou num terminal. Deu certo: recolhe
+    /// o arco. Deu erro: marca a bolinha de vermelho e abre o arco, para o erro
+    /// aparecer (útil no atalho).
+    fn open_folder(&mut self, idx: usize, opener: Opener) {
         let Some(folder) = self.app.config.folders.get(idx).map(|f| f.path.clone()) else { return };
-        match launcher::open_in_vscode(&folder) {
+        match opener.open(&folder) {
             Ok(()) => {
                 self.app.errors.remove(&folder);
                 self.set_expanded(false);
@@ -514,18 +519,18 @@ impl State {
             let expand = !self.app.expanded;
             self.set_expanded(expand);
         } else if (HOTKEY_FOLDER..HOTKEY_FOLDER + HOTKEY_FOLDERS).contains(&id) {
-            self.open_folder((id - HOTKEY_FOLDER) as usize);
+            self.open_folder((id - HOTKEY_FOLDER) as usize, Opener::VsCode);
         }
     }
 
-    fn activate(&mut self, target: Target) {
+    fn activate(&mut self, target: Target, opener: Opener) {
         match target {
             Target::Big => {
                 let expand = !self.app.expanded;
                 self.set_expanded(expand);
             }
             Target::Bubble(i) => match self.app.bubble_kind(i) {
-                Some(BubbleKind::Folder(idx)) => self.open_folder(idx),
+                Some(BubbleKind::Folder(idx)) => self.open_folder(idx, opener),
                 Some(BubbleKind::Add) => self.start_picking(),
                 // O menu roda um loop modal: abre depois, fora deste handler.
                 Some(BubbleKind::More) => unsafe {
@@ -752,7 +757,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let s = &mut *ptr;
                 let p = s.to_logical(lp);
-                s.on_left_up(p);
+                let opener = Opener::from_modifiers(wp & MK_SHIFT != 0, wp & MK_CONTROL != 0);
+                s.on_left_up(p, opener);
                 0
             }
             WM_RBUTTONUP => {
@@ -836,7 +842,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 } else if let Some(it) = pick(MENU_OPEN) {
                     if let Some(idx) = index_of(s, it) {
-                        s.open_folder(idx);
+                        // Shift ou Ctrl no clique do menu valem como no arco.
+                        let opener = Opener::from_modifiers(
+                            GetKeyState(VK_SHIFT as i32) < 0,
+                            GetKeyState(VK_CONTROL as i32) < 0,
+                        );
+                        s.open_folder(idx, opener);
                     }
                 }
                 0
