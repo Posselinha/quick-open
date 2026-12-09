@@ -216,6 +216,16 @@ impl Canvas {
         out
     }
 
+    /// Pixels em BGRA com alpha comum (não pré-multiplicado), o formato dos ícones.
+    pub fn to_bgra_straight(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixmap.data().len());
+        for px in self.pixmap.pixels() {
+            let c = px.demultiply();
+            out.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+        }
+        out
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.pixmap.width(), self.pixmap.height())
     }

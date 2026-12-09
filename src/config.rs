@@ -139,6 +139,9 @@ pub struct Config {
     /// abrir uma janela nova (`code -n`). Marcado pelo menu do botão direito.
     #[serde(default)]
     pub reuse_window: bool,
+    /// Widget escondido pelo ícone da bandeja. Só é gravado quando é `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// Formato antigo: canto do ícone em pontos lógicos. Só é lido (para migrar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 2]>,
@@ -286,6 +289,17 @@ mod tests {
         assert!(cfg.folders.is_empty());
         assert_eq!(cfg.pos, None);
         assert!(!cfg.reuse_window);
+        assert!(!cfg.hidden);
+    }
+
+    #[test]
+    fn hidden_so_e_gravado_quando_ligado() {
+        let mut cfg = Config::default();
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("hidden"));
+        cfg.hidden = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""hidden":true"#), "{json}");
+        assert!(Config::parse(&json).unwrap().hidden);
     }
 
     #[test]

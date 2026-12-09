@@ -6,6 +6,7 @@ mod autostart;
 mod config;
 mod launcher;
 mod render;
+mod tray;
 mod window;
 
 fn main() {

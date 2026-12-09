@@ -501,6 +501,17 @@ fn truncate(font: &ab_glyph::FontVec, text: &str, size: f32, max_w: f32) -> Stri
 }
 
 /// Nome curto: o da pasta, ou o do workspace sem o ".code-workspace".
+/// Lado, em pontos, do ícone da bandeja: o `Canvas` usa a escala `pixels / TRAY_ICON`.
+pub const TRAY_ICON: f32 = 16.0;
+
+/// Ícone da bandeja: o mesmo círculo azul com "</>" do widget, no quadrado de
+/// `TRAY_ICON` pontos.
+pub fn draw_tray_icon(canvas: &mut Canvas, fonts: &Fonts) {
+    let c = TRAY_ICON / 2.0;
+    canvas.circle((c, c), c - 0.25, VSCODE_BLUE);
+    canvas.text(fonts.mono.as_ref().or(fonts.ui.as_ref()), "</>", 6.5, (c, c), Align::Center, WHITE);
+}
+
 pub fn folder_name(path: &Path) -> String {
     let name = if is_workspace(path) { path.file_stem() } else { path.file_name() };
     name.map(|n| n.to_string_lossy().into_owned())

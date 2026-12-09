@@ -27,9 +27,12 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Abrir ou fechar o arco pelo teclado | **Ctrl+Alt+Shift+Q**, de qualquer programa |
 | Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **9**, na ordem do config (o menu do **…** mostra o atalho de cada uma) |
 | Abrir na janela do VS Code que já está aberta, em vez de uma nova | Botão direito no círculo azul → marque **Reusar a janela do VS Code** |
-| Menu (Reusar a janela do VS Code, Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul |
+| Esconder ou mostrar o widget | Clique no ícone do Quick Open na bandeja (ao lado do relógio) |
+| Menu (Esconder o widget, Reusar a janela do VS Code, Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul ou no ícone da bandeja |
 
 O arco também fecha sozinho quando você clica fora dele.
+
+Com o widget escondido, os atalhos continuam valendo: **Ctrl+Alt+Shift+Q** mostra o arco, que some de novo ao fechar. O widget continua escondido ao reiniciar, até você clicar no ícone da bandeja. Se o ícone não aparecer ao lado do relógio, ele está na seta **^** de ícones ocultos.
 
 Se uma pasta não existir mais, ou se o VS Code não abrir, a bolinha dela fica com o contorno vermelho e o motivo aparece ao passar o mouse.
 
@@ -82,6 +85,8 @@ Cada item pode ser uma pasta ou um arquivo `.code-workspace` (o rótulo mostra "
 - `color`: cor do contorno da bolinha, em `#RRGGBB` ou `#RGB`. Uma cor inválida é ignorada.
 - `icon`: até 2 caracteres no lugar das iniciais, como `★`, `API` ou um emoji. O emoji aparece em uma cor só, e um caractere que nenhuma fonte do Windows tenha é trocado pelas iniciais.
 
+`hidden`: aparece com `true` quando o widget foi escondido pela bandeja.
+
 `reuse_window`: com `true`, a pasta abre na última janela ativa do VS Code (`code -r`) em vez de uma janela nova (`code -n`). É o mesmo que marcar **Reusar a janela do VS Code** no menu.
 
 O próprio arquivo traz esse resumo, com um exemplo e sugestões de cores e símbolos, na chave `_ajuda` do topo. JSON não aceita comentários, então a ajuda é uma chave comum: o programa a regrava e a ignora na leitura.
@@ -101,6 +106,7 @@ O widget não usa framework de interface. Ele desenha tudo em software e entrega
 | `src/app.rs` | Estado, geometria do arco, teste de clique e o que desenhar |
 | `src/render.rs` | Desenho: círculos e linhas com `tiny-skia`, texto com `ab_glyph` e a fonte Segoe UI |
 | `src/config.rs` | Leitura e gravação do `config.json` |
+| `src/tray.rs` | Ícone na bandeja do sistema |
 | `src/launcher.rs` | Executa `code -n <pasta>` (ou `-r`, para reusar a janela) sem abrir console |
 
 ## Publicar uma versão

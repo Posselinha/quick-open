@@ -8,6 +8,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::SystemTime;
 
@@ -24,7 +25,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,7 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MessageBoxW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL, DestroyIcon, HICON,
+    RegisterWindowMessageW, SM_CXSMICON, SW_HIDE,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_HAND, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
@@ -47,11 +49,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout, display_name};
+use crate::app::{App, BubbleKind, ICON_SIZE, TRAY_ICON, Target, choose_layout, display_name, draw_tray_icon};
 use crate::config::{self, Config, Loaded, is_workspace};
 use crate::autostart;
 use crate::launcher::Opener;
 use crate::render::{Canvas, Fonts};
+use crate::tray;
 
 // Constantes que o windows-sys espalha por outros módulos.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -68,6 +71,7 @@ const MENU_AUTOSTART: u32 = 1;
 const MENU_CONFIG: u32 = 2;
 const MENU_QUIT: u32 = 3;
 const MENU_REUSE: u32 = 4;
+const MENU_VISIBLE: u32 = 5;
 /// Comandos do menu do "…": abrir e remover a pasta `i` da lista do menu.
 const MENU_OPEN: u32 = 100;
 const MENU_REMOVE: u32 = 200;
@@ -76,6 +80,10 @@ const WM_APP_ADD_MENU: u32 = WM_APP + 7;
 /// Comandos do menu do botão direito no "+".
 const MENU_ADD_FOLDER: u32 = 1;
 const MENU_ADD_WORKSPACE: u32 = 2;
+/// Cliques no ícone da bandeja (o evento do mouse vem no `lParam`).
+const WM_APP_TRAY: u32 = WM_APP + 8;
+/// Mensagem `TaskbarCreated`: o Explorer reiniciou e o ícone da bandeja sumiu.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// O que o seletor do "+" escolhe.
 #[derive(Clone, Copy, PartialEq)]
@@ -164,6 +172,8 @@ struct State {
     pending_warning: Option<String>,
     /// Modo de teste (`QUICK_OPEN_EXPANDED`): o arco não recolhe ao perder o foco.
     keep_open: bool,
+    /// Ícone da bandeja (destruído ao sair).
+    tray_icon: HICON,
 }
 
 impl State {
@@ -295,8 +305,36 @@ impl State {
             self.set_icon_pos(icon);
         }
         self.present();
+        self.sync_visibility();
         if expanded {
             unsafe { SetForegroundWindow(self.hwnd) };
+        }
+    }
+
+    /// Mostra a janela, a não ser que o widget esteja escondido pela bandeja. Escondido,
+    /// ele ainda aparece enquanto o arco está aberto (por um atalho ou um erro).
+    fn sync_visibility(&self) {
+        let show = !self.app.config.hidden || self.app.expanded;
+        unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    }
+
+    /// Esconde ou mostra o widget (ícone da bandeja ou menu) e grava a escolha.
+    fn set_hidden(&mut self, hidden: bool) {
+        // Uma edição à mão no config.json não pode ser apagada.
+        self.reload_config_if_changed();
+        if hidden {
+            self.app.reorder = None;
+            self.set_expanded(false);
+        }
+        self.app.config.hidden = hidden;
+        self.save_config();
+        self.sync_visibility();
+    }
+
+    /// Põe o ícone na bandeja (ao abrir e quando o Explorer reinicia).
+    fn add_tray_icon(&self) {
+        if !tray::add(self.hwnd, self.tray_icon, WM_APP_TRAY, "Quick Open") {
+            eprintln!("não foi possível pôr o ícone na bandeja");
         }
     }
 
@@ -671,17 +709,21 @@ impl State {
 
 /// Mostra o menu do botão direito no cursor e devolve o comando escolhido (0 = nenhum).
 /// Não toca no estado: durante o menu, outras mensagens podem chegar ao `wndproc`.
-fn track_menu(hwnd: HWND, autostart_on: bool, reuse_on: bool) -> u32 {
+/// `hidden`: o widget está escondido (o primeiro item vira "Mostrar o widget").
+fn track_menu(hwnd: HWND, hidden: bool, autostart_on: bool, reuse_on: bool) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return 0;
         }
         let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let visible = wide(if hidden { "Mostrar o widget" } else { "Esconder o widget" });
         let reuse = wide("Reusar a janela do VS Code");
         let autostart = wide("Iniciar com o Windows");
         let config = wide("Abrir config.json");
         let quit = wide("Sair");
+        AppendMenuW(menu, MF_STRING, MENU_VISIBLE as usize, visible.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | check(reuse_on), MENU_REUSE as usize, reuse.as_ptr());
         AppendMenuW(menu, MF_STRING | check(autostart_on), MENU_AUTOSTART as usize, autostart.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_CONFIG as usize, config.as_ptr());
@@ -773,6 +815,7 @@ fn open_config(hwnd: HWND, path: &Path) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_DESTROY {
+            tray::remove(hwnd);
             for &(id, _) in HOTKEYS {
                 UnregisterHotKey(hwnd, id);
             }
@@ -782,6 +825,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+            (*ptr).add_tray_icon();
+            return 0;
         }
         // Só acessamos o estado nas mensagens abaixo; as mensagens enviadas de forma
         // síncrona durante elas (posição, captura, ativação) vão direto ao DefWindowProc.
@@ -850,9 +897,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_APP_MENU => {
                 let autostart_on = autostart::is_enabled();
                 let reuse_on = (*ptr).app.config.reuse_window;
+                let hidden = (*ptr).app.config.hidden;
                 // Nenhuma referência ao estado vive durante o menu nem as caixas de erro.
-                match track_menu(hwnd, autostart_on, reuse_on) {
+                match track_menu(hwnd, hidden, autostart_on, reuse_on) {
                     MENU_QUIT => (*ptr).quit(),
+                    MENU_VISIBLE => (*ptr).set_hidden(!hidden),
                     MENU_REUSE => {
                         let s = &mut *ptr;
                         // Uma edição à mão no config.json não pode ser apagada.
@@ -875,6 +924,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         None => show_error(hwnd, "Pasta de configuração não encontrada"),
                     },
+                    _ => {}
+                }
+                0
+            }
+            WM_APP_TRAY => {
+                match (lp as u32) & 0xFFFF {
+                    WM_LBUTTONUP => {
+                        let s = &mut *ptr;
+                        if s.drag.is_none() && !s.app.picking {
+                            let hidden = s.app.config.hidden;
+                            s.set_hidden(!hidden);
+                        }
+                    }
+                    // O menu roda um loop modal: abre depois, fora deste handler.
+                    WM_RBUTTONUP => {
+                        PostMessageW(hwnd, WM_APP_MENU, 0, 0);
+                    }
                     _ => {}
                 }
                 0
@@ -997,9 +1063,22 @@ pub fn run(app: App, warning: Option<String>) {
             }
         }
 
+        // Ícone da bandeja no tamanho pequeno do sistema (16 px a 100%, 20 a 125%).
+        let tray_px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()).max(16);
+        let fonts = Fonts::load();
+        let tray_icon = match Canvas::new(tray_px as u32, tray_px as u32, tray_px as f32 / TRAY_ICON) {
+            Some(mut canvas) => {
+                draw_tray_icon(&mut canvas, &fonts);
+                tray::icon_from_bgra(&canvas.to_bgra_straight(), tray_px)
+            }
+            None => null_mut(),
+        };
+        let taskbar_created = wide("TaskbarCreated");
+        TASKBAR_CREATED.store(RegisterWindowMessageW(taskbar_created.as_ptr()), Ordering::Relaxed);
+
         let state = Box::new(State {
             app,
-            fonts: Fonts::load(),
+            fonts,
             hwnd,
             scale: GetDpiForWindow(hwnd) as f32 / 96.0,
             pos,
@@ -1011,6 +1090,7 @@ pub fn run(app: App, warning: Option<String>) {
             config_mtime: config::modified(),
             pending_warning: warning,
             keep_open: std::env::var_os("QUICK_OPEN_EXPANDED").is_some(),
+            tray_icon,
         });
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -1020,7 +1100,8 @@ pub fn run(app: App, warning: Option<String>) {
         if (*ptr).keep_open {
             (*ptr).set_expanded(true);
         }
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        (*ptr).sync_visibility();
+        (*ptr).add_tray_icon();
         if (*ptr).pending_warning.is_some() {
             PostMessageW(hwnd, WM_APP_WARN, 0, 0);
         }
@@ -1031,7 +1112,10 @@ pub fn run(app: App, warning: Option<String>) {
             DispatchMessageW(&msg);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Box::from_raw(ptr));
+        let state = Box::from_raw(ptr);
+        if !state.tray_icon.is_null() {
+            DestroyIcon(state.tray_icon);
+        }
     }
 }
 
