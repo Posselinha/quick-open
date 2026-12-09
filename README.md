@@ -1,0 +1,83 @@
+# Quick Open
+
+Widget para Windows, escrito em Rust, que fica sempre por cima das outras janelas e abre até 5 pastas no VS Code com um clique.
+
+O widget é um círculo azul pequeno. Ao clicar nele, as pastas aparecem como bolinhas em arco ao lado, e cada bolinha abre a sua pasta numa janela nova do VS Code.
+
+## Uso
+
+| Ação | Como |
+|---|---|
+| Abrir ou fechar o arco de pastas | Clique no círculo azul |
+| Mover o widget | Arraste o círculo azul |
+| Abrir uma pasta no VS Code | Clique na bolinha dela; o nome aparece ao passar o mouse |
+| Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 5 pastas |
+| Remover pasta | Passe o mouse na bolinha e clique no **×** |
+| Fechar o programa | Botão direito no círculo azul |
+
+O arco também fecha sozinho quando você clica fora dele.
+
+Se uma pasta não existir mais, ou se o VS Code não abrir, a bolinha dela fica com o contorno vermelho e o motivo aparece ao passar o mouse.
+
+## Requisitos
+
+- Windows 10 ou 11
+- [Rust](https://rustup.rs) para compilar
+- VS Code, com o comando `code` no PATH ou instalado no local padrão (`%LOCALAPPDATA%\Programs\Microsoft VS Code`)
+
+## Compilar e rodar
+
+```powershell
+cargo build --release
+.\target\release\quick-open.exe
+```
+
+A versão release roda sem janela de console. Só uma cópia do widget roda por vez: se você abrir outra, ela fecha sozinha.
+
+## Iniciar com o Windows
+
+1. Copie o executável para um lugar fixo. Assim, recompilar o projeto não esbarra no `.exe` em uso. Feche o widget antes.
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\quick-open"
+   Copy-Item ".\target\release\quick-open.exe" "$env:LOCALAPPDATA\Programs\quick-open\" -Force
+   ```
+
+2. Crie o atalho na pasta de inicialização:
+
+   ```powershell
+   $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Startup'))\Quick Open.lnk")
+   $s.TargetPath = "$env:LOCALAPPDATA\Programs\quick-open\quick-open.exe"
+   $s.WorkingDirectory = "$env:LOCALAPPDATA\Programs\quick-open"
+   $s.Save()
+   ```
+
+Para desativar, apague o atalho `Quick Open` da pasta que abre com `shell:startup` (no Win+R).
+
+Depois de recompilar, repita o passo 1 para atualizar a cópia instalada.
+
+## Configuração
+
+As pastas e a posição do ícone ficam em `%APPDATA%\quick-open\config\config.json`:
+
+```json
+{
+  "folders": ["C:\\projetos\\meu-app", "C:\\projetos\\outro"],
+  "pos": [232.8, 223.2]
+}
+```
+
+A posição está em pontos lógicos (pixels a 100% de escala). Se o arquivo não existir ou estiver inválido, o widget começa vazio.
+
+## Como funciona
+
+O widget não usa framework de interface. Ele desenha tudo em software e entrega a imagem a uma janela *layered* do Windows (`UpdateLayeredWindow`) com transparência por pixel. Isso dá três coisas: bordas suavizadas nos círculos, cliques que passam pelas áreas transparentes e um executável de cerca de 3 MB.
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `src/main.rs` | Entrada: garante uma cópia só, carrega a configuração e abre a janela |
+| `src/window.rs` | Janela Win32, mouse, arrasto, foco, DPI e o seletor de pasta numa thread separada |
+| `src/app.rs` | Estado, geometria do arco, teste de clique e o que desenhar |
+| `src/render.rs` | Desenho: círculos e linhas com `tiny-skia`, texto com `ab_glyph` e a fonte Segoe UI |
+| `src/config.rs` | Leitura e gravação do `config.json` |
+| `src/launcher.rs` | Executa `code -n <pasta>` sem abrir console |

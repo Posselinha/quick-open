@@ -1,0 +1,8 @@
+/target
+
+# Contexto local para desenvolvimento com agentes de IA (nao publicar)
+/AGENTS.md
+/CLAUDE.md
+/ARCHITECTURE.md
+/DECISIONS.md
+/docs/

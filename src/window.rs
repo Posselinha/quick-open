@@ -1,0 +1,452 @@
+//! Janela Win32 "layered" com transparência real por pixel (`UpdateLayeredWindow`).
+//!
+//! Pixels transparentes não aparecem e deixam o clique passar para o que está atrás.
+//! O desenho vem de `App::draw` em software; aqui ficam a janela, o mouse e o arrasto.
+
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::mpsc::{self, Receiver};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_HAND, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::app::{App, BubbleKind, EXP_SHIFT_Y, Target};
+use crate::launcher;
+use crate::render::{Canvas, Fonts};
+
+// Constantes que o windows-sys espalha por outros módulos.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const MK_LBUTTON: usize = 0x0001;
+const WM_APP_BLUR: u32 = WM_APP + 1;
+const WM_APP_PICKED: u32 = WM_APP + 2;
+/// Movimento mínimo (em pontos) para um clique virar arrasto.
+const DRAG_THRESHOLD: f32 = 4.0;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Já existe outra cópia do widget rodando? Duas cópias sobrescreveriam o config.json
+/// uma da outra (cada uma salva a própria lista de pastas).
+pub fn already_running() -> bool {
+    let name = wide("quick-open-single-instance");
+    unsafe {
+        // O handle fica aberto até o processo terminar, de propósito.
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
+    }
+}
+
+struct Drag {
+    cursor: POINT,
+    window: (i32, i32),
+}
+
+struct State {
+    app: App,
+    fonts: Fonts,
+    hwnd: HWND,
+    /// Pixels por ponto lógico (DPI / 96).
+    scale: f32,
+    /// Canto superior esquerdo da janela, em pixels de tela.
+    pos: (i32, i32),
+    /// Botão esquerdo pressionado: onde e sobre o quê.
+    press: Option<((f32, f32), Option<Target>)>,
+    drag: Option<Drag>,
+    tracking_leave: bool,
+    last_key: (Option<Target>, Option<usize>),
+    picker: Option<Receiver<Option<PathBuf>>>,
+}
+
+impl State {
+    fn to_logical(&self, lp: LPARAM) -> (f32, f32) {
+        let x = (lp & 0xFFFF) as u16 as i16 as f32;
+        let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as f32;
+        (x / self.scale, y / self.scale)
+    }
+
+    /// Desenha o estado atual e entrega à janela (tamanho e posição juntos).
+    fn present(&mut self) {
+        self.last_key = self.app.visual_key();
+        let (lw, lh) = self.app.size();
+        let w = (lw * self.scale).ceil() as i32;
+        let h = (lh * self.scale).ceil() as i32;
+        let Some(mut canvas) = Canvas::new(w as u32, h as u32, self.scale) else { return };
+        self.app.draw(&mut canvas, &self.fonts);
+        let (cw, ch) = canvas.size();
+        let (w, h) = (cw as i32, ch as i32);
+        let bgra = canvas.to_bgra();
+
+        unsafe {
+            let screen = GetDC(null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // de cima para baixo
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !dib.is_null() && !bits.is_null() {
+                copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+                let old = SelectObject(mem, dib);
+                let dst = POINT { x: self.pos.0, y: self.pos.1 };
+                let size = SIZE { cx: w, cy: h };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(self.hwnd, screen, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+                SelectObject(mem, old);
+                DeleteObject(dib);
+            }
+            DeleteDC(mem);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    fn redraw_if_changed(&mut self) {
+        if self.app.visual_key() != self.last_key {
+            self.present();
+        }
+    }
+
+    fn set_expanded(&mut self, expanded: bool) {
+        if self.app.expanded == expanded {
+            return;
+        }
+        let shift = (EXP_SHIFT_Y * self.scale).round() as i32;
+        self.pos.1 += if expanded { -shift } else { shift };
+        self.app.expanded = expanded;
+        self.present();
+        if expanded {
+            unsafe { SetForegroundWindow(self.hwnd) };
+        }
+    }
+
+    /// Salva a posição do ícone (sempre a do modo mínimo), em pontos lógicos.
+    fn save_position(&mut self) {
+        let mut y = self.pos.1 as f32 / self.scale;
+        if self.app.expanded {
+            y += EXP_SHIFT_Y;
+        }
+        self.app.config.pos = Some([self.pos.0 as f32 / self.scale, y]);
+        self.app.config.save();
+    }
+
+    fn on_mouse_move(&mut self, p: (f32, f32), left_down: bool) {
+        if !self.tracking_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut tme) };
+            self.tracking_leave = true;
+        }
+
+        if let Some(drag) = &self.drag {
+            if !left_down {
+                self.end_drag();
+                return;
+            }
+            let mut cur = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut cur) };
+            self.pos = (
+                drag.window.0 + cur.x - drag.cursor.x,
+                drag.window.1 + cur.y - drag.cursor.y,
+            );
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    self.pos.0,
+                    self.pos.1,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+
+        self.app.hover = Some(p);
+        if let Some((start, Some(Target::Big))) = self.press
+            && left_down
+            && ((p.0 - start.0).powi(2) + (p.1 - start.1).powi(2)).sqrt() > DRAG_THRESHOLD
+        {
+            let mut cursor = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut cursor) };
+            self.drag = Some(Drag { cursor, window: self.pos });
+            self.press = None;
+        }
+        self.redraw_if_changed();
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.save_position();
+    }
+
+    fn on_left_down(&mut self, p: (f32, f32)) {
+        unsafe { SetCapture(self.hwnd) };
+        self.press = Some((p, self.app.hit(p)));
+    }
+
+    fn on_left_up(&mut self, p: (f32, f32)) {
+        unsafe { ReleaseCapture() };
+        if self.drag.is_some() {
+            self.end_drag();
+            return;
+        }
+        let Some((_, pressed)) = self.press.take() else { return };
+        let target = self.app.hit(p);
+        if target.is_some() && target == pressed {
+            self.activate(target.unwrap());
+        }
+    }
+
+    fn activate(&mut self, target: Target) {
+        match target {
+            Target::Big => {
+                let expand = !self.app.expanded;
+                self.set_expanded(expand);
+            }
+            Target::Bubble(i) => match self.app.bubble_kind(i) {
+                Some(BubbleKind::Folder(idx)) => {
+                    let folder = self.app.config.folders[idx].clone();
+                    match launcher::open_in_vscode(&folder) {
+                        Ok(()) => {
+                            self.app.errors.remove(&folder);
+                            self.set_expanded(false);
+                        }
+                        Err(e) => {
+                            self.app.errors.insert(folder, e);
+                            self.present();
+                        }
+                    }
+                }
+                Some(BubbleKind::Add) => self.start_picking(),
+                None => {}
+            },
+            Target::Badge(i) => {
+                if let Some(BubbleKind::Folder(idx)) = self.app.bubble_kind(i) {
+                    let removed = self.app.config.folders.remove(idx);
+                    self.app.errors.remove(&removed);
+                    self.app.config.save();
+                    self.present();
+                }
+            }
+        }
+    }
+
+    fn start_picking(&mut self) {
+        if self.app.picking {
+            return;
+        }
+        self.app.picking = true;
+        let (tx, rx) = mpsc::channel();
+        self.picker = Some(rx);
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let folder = rfd::FileDialog::new()
+                .set_title("Escolha uma pasta para o Quick Open")
+                .pick_folder();
+            let _ = tx.send(folder);
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_PICKED, 0, 0) };
+        });
+        self.present();
+    }
+
+    fn on_picked(&mut self) {
+        if let Some(rx) = self.picker.take()
+            && let Ok(Some(folder)) = rx.try_recv()
+            && self.app.config.add_folder(folder)
+        {
+            self.app.config.save();
+        }
+        self.app.picking = false;
+        self.present();
+        unsafe { SetForegroundWindow(self.hwnd) };
+    }
+
+    fn on_right_up(&mut self, p: (f32, f32)) {
+        if self.app.hit(p) == Some(Target::Big) {
+            self.save_position();
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        // Só acessamos o estado nas mensagens abaixo; as mensagens enviadas de forma
+        // síncrona durante elas (posição, captura, ativação) vão direto ao DefWindowProc.
+        match msg {
+            WM_MOUSEMOVE => {
+                let s = &mut *ptr;
+                let p = s.to_logical(lp);
+                s.on_mouse_move(p, wp & MK_LBUTTON != 0);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let s = &mut *ptr;
+                let p = s.to_logical(lp);
+                s.on_left_down(p);
+                0
+            }
+            WM_LBUTTONUP => {
+                let s = &mut *ptr;
+                let p = s.to_logical(lp);
+                s.on_left_up(p);
+                0
+            }
+            WM_RBUTTONUP => {
+                let s = &mut *ptr;
+                let p = s.to_logical(lp);
+                s.on_right_up(p);
+                0
+            }
+            WM_MOUSELEAVE => {
+                let s = &mut *ptr;
+                s.tracking_leave = false;
+                if s.drag.is_none() {
+                    s.app.hover = None;
+                    s.redraw_if_changed();
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                if (wp & 0xFFFF) as u32 == WA_INACTIVE {
+                    // Tratado depois, fora de qualquer outro handler.
+                    PostMessageW(hwnd, WM_APP_BLUR, 0, 0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_APP_BLUR => {
+                let s = &mut *ptr;
+                if s.app.expanded && !s.app.picking && s.drag.is_none() {
+                    s.set_expanded(false);
+                }
+                0
+            }
+            WM_APP_PICKED => {
+                (*ptr).on_picked();
+                0
+            }
+            WM_DPICHANGED => {
+                let s = &mut *ptr;
+                s.scale = (wp & 0xFFFF) as f32 / 96.0;
+                let r = &*(lp as *const RECT);
+                s.pos = (r.left, r.top);
+                s.present();
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+pub fn run(app: App) {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinstance = GetModuleHandleW(null());
+        let class = wide("QuickOpenWidget");
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinstance;
+        wc.lpszClassName = class.as_ptr();
+        wc.hCursor = LoadCursorW(null_mut(), IDC_HAND);
+        RegisterClassW(&wc);
+
+        let sys_scale = GetDpiForSystem() as f32 / 96.0;
+        let pos = app
+            .config
+            .pos
+            .map(|[x, y]| ((x * sys_scale).round() as i32, (y * sys_scale).round() as i32))
+            .unwrap_or((100, 100));
+
+        let title = wide("Quick Open");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            pos.0,
+            pos.1,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let state = Box::new(State {
+            app,
+            fonts: Fonts::load(),
+            hwnd,
+            scale: GetDpiForWindow(hwnd) as f32 / 96.0,
+            pos,
+            press: None,
+            drag: None,
+            tracking_leave: false,
+            last_key: (None, None),
+            picker: None,
+        });
+        let ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        (*ptr).present();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(ptr));
+    }
+}
