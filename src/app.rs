@@ -129,6 +129,19 @@ impl BubbleGeo {
     }
 }
 
+/// Reordenação em andamento: uma pasta sendo arrastada pelo arco.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Reorder {
+    /// Índice da pasta arrastada em `config.folders`.
+    pub from: usize,
+    /// Posição no arco onde ela vai cair ao soltar.
+    pub to: usize,
+    /// Centro da bolinha arrastada, que segue o cursor.
+    pub pos: (f32, f32),
+    /// Do cursor ao centro da bolinha, para ela não pular quando o arrasto começa.
+    grab: (f32, f32),
+}
+
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
@@ -144,6 +157,8 @@ pub struct App {
     pub hover: Option<(f32, f32)>,
     /// Disposição do arco no modo expandido.
     pub layout: Layout,
+    /// Pasta sendo arrastada para outra posição do arco.
+    pub reorder: Option<Reorder>,
 }
 
 impl App {
@@ -155,6 +170,7 @@ impl App {
             picking: false,
             hover: None,
             layout: Layout::default(),
+            reorder: None,
         }
     }
 
@@ -191,29 +207,82 @@ impl App {
         if n < MAX_FOLDERS { n + 1 } else { n }
     }
 
+    /// Centro da posição `i` de um arco com `n` bolinhas.
+    fn arc_point(&self, i: usize, n: usize) -> (f32, f32) {
+        let center = self.center();
+        let dir = if self.layout.side == Side::Right { 1.0 } else { -1.0 };
+        let deg = self.layout.base_deg + (i as f32 - (n as f32 - 1.0) / 2.0) * STEP_DEG;
+        let angle = deg * PI / 180.0;
+        (center.0 + dir * angle.cos() * ORBIT, center.1 + angle.sin() * ORBIT)
+    }
+
     fn bubbles(&self) -> Vec<BubbleGeo> {
         if !self.expanded {
             return Vec::new();
         }
-        let mut kinds: Vec<BubbleKind> =
-            (0..self.config.folders.len()).map(BubbleKind::Folder).collect();
+        // Durante a reordenação, as outras pastas já abrem espaço onde ela vai cair.
+        let mut order: Vec<usize> = (0..self.config.folders.len()).collect();
+        if let Some(r) = self.reorder {
+            let f = order.remove(r.from);
+            order.insert(r.to, f);
+        }
+        let mut kinds: Vec<BubbleKind> = order.into_iter().map(BubbleKind::Folder).collect();
         if self.config.folders.len() < MAX_FOLDERS {
             kinds.push(BubbleKind::Add);
         }
-        let n = kinds.len() as f32;
-        let center = self.center();
+        let n = kinds.len();
         let side = self.layout.side;
-        let dir = if side == Side::Right { 1.0 } else { -1.0 };
         kinds
             .into_iter()
             .enumerate()
             .map(|(i, kind)| {
-                let deg = self.layout.base_deg + (i as f32 - (n - 1.0) / 2.0) * STEP_DEG;
-                let angle = deg * PI / 180.0;
-                let c = (center.0 + dir * angle.cos() * ORBIT, center.1 + angle.sin() * ORBIT);
+                let c = match self.reorder {
+                    Some(r) if kind == BubbleKind::Folder(r.from) => r.pos,
+                    _ => self.arc_point(i, n),
+                };
                 BubbleGeo { kind, c, side }
             })
             .collect()
+    }
+
+    /// Começa a arrastar a bolinha `i` (só pastas), pega no ponto `p`.
+    pub fn start_reorder(&mut self, i: usize, p: (f32, f32)) -> bool {
+        if self.reorder.is_some() || self.config.folders.len() < 2 {
+            return false;
+        }
+        let geos = self.bubbles();
+        let Some(g) = geos.get(i) else { return false };
+        let BubbleKind::Folder(from) = g.kind else { return false };
+        self.reorder = Some(Reorder {
+            from,
+            to: from,
+            pos: g.c,
+            grab: (g.c.0 - p.0, g.c.1 - p.1),
+        });
+        true
+    }
+
+    /// Leva a bolinha arrastada para o cursor e escolhe a posição mais próxima no arco.
+    pub fn move_reorder(&mut self, p: (f32, f32)) {
+        let Some(mut r) = self.reorder else { return };
+        let (w, h) = self.size();
+        let m = SMALL_R + 2.0;
+        r.pos = ((p.0 + r.grab.0).clamp(m, w - m), (p.1 + r.grab.1).clamp(m, h - m));
+        let n = self.bubble_count();
+        r.to = (0..self.config.folders.len())
+            .min_by(|&a, &b| {
+                dist(r.pos, self.arc_point(a, n)).total_cmp(&dist(r.pos, self.arc_point(b, n)))
+            })
+            .unwrap_or(r.from);
+        self.reorder = Some(r);
+    }
+
+    /// Solta a bolinha arrastada. Retorna `true` se a ordem das pastas mudou.
+    pub fn finish_reorder(&mut self) -> bool {
+        match self.reorder.take() {
+            Some(r) => self.config.move_folder(r.from, r.to),
+            None => false,
+        }
     }
 
     pub fn bubble_kind(&self, i: usize) -> Option<BubbleKind> {
@@ -247,7 +316,9 @@ impl App {
     }
 
     pub fn draw(&self, canvas: &mut Canvas, fonts: &Fonts) {
-        let hovered = self.hover.and_then(|p| self.hit(p));
+        // Durante a reordenação o hover não vale: só a bolinha arrastada se destaca.
+        let hover = if self.reorder.is_some() { None } else { self.hover };
+        let hovered = hover.and_then(|p| self.hit(p));
         let center = self.center();
 
         // Círculo grande.
@@ -268,12 +339,22 @@ impl App {
         }
 
         let geos = self.bubbles();
-        let near = self.hover.and_then(|p| self.near_bubble(&geos, p));
+        let near = hover.and_then(|p| self.near_bubble(&geos, p));
         let mut label: Option<((f32, f32), String, bool)> = None;
 
-        for (i, g) in geos.iter().enumerate() {
-            let is_near = near == Some(i);
+        // A bolinha arrastada é desenhada por último, por cima das outras.
+        let dragged = |g: &BubbleGeo| matches!(self.reorder, Some(r) if g.kind == BubbleKind::Folder(r.from));
+        let mut idxs: Vec<usize> = (0..geos.len()).collect();
+        idxs.sort_by_key(|&i| dragged(&geos[i]));
+
+        for i in idxs {
+            let g = &geos[i];
+            let is_dragged = dragged(g);
+            let is_near = near == Some(i) || is_dragged;
             let fill = if is_near { BUBBLE_BG_HOVER } else { BUBBLE_BG };
+            if is_dragged {
+                canvas.circle((g.c.0, g.c.1 + 3.0), SMALL_R + 3.0, SHADOW);
+            }
             canvas.circle((g.c.0, g.c.1 + 1.0), SMALL_R + 1.0, SHADOW);
             canvas.circle(g.c, SMALL_R, fill);
 
@@ -291,7 +372,9 @@ impl App {
                             None => folder_name(folder),
                         };
                         label = Some((g.c, text, error.is_some()));
+                    }
 
+                    if is_near && !is_dragged {
                         // Selo "×" para remover.
                         let b = g.badge();
                         let badge_fill = if hovered == Some(Target::Badge(i)) {
@@ -488,6 +571,38 @@ mod tests {
             let c_min = app.center();
             assert_eq!((c_exp.0 - off.0, c_exp.1 - off.1), c_min);
         }
+    }
+
+    #[test]
+    fn arrastar_pasta_para_outra_posicao_reordena() {
+        let mut app = app_com(3, Layout::default());
+        let n = app.bubble_count();
+        let start = app.bubbles()[0].c;
+        assert!(app.start_reorder(0, start));
+        // Leva a primeira pasta até a posição da terceira.
+        app.move_reorder(app.arc_point(2, n));
+        assert_eq!(app.reorder.unwrap().to, 2);
+        // As outras já abrem espaço: a pasta 1 ocupa a posição 0.
+        let geos = app.bubbles();
+        assert_eq!(geos[0].kind, BubbleKind::Folder(1));
+        assert_eq!(geos[0].c, app.arc_point(0, n));
+        assert!(app.finish_reorder());
+        assert_eq!(app.config.folders, ["C:\\p1", "C:\\p2", "C:\\p0"].map(PathBuf::from));
+        assert!(app.reorder.is_none());
+    }
+
+    #[test]
+    fn soltar_no_mesmo_lugar_nao_muda_e_o_mais_nao_se_arrasta() {
+        let mut app = app_com(2, Layout::default());
+        let p = app.bubbles()[1].c;
+        assert!(app.start_reorder(1, p));
+        app.move_reorder((p.0 + 3.0, p.1 + 3.0));
+        assert!(!app.finish_reorder());
+        // O "+" (índice 2) não entra na reordenação.
+        assert!(!app.start_reorder(2, app.bubbles()[2].c));
+        // Nem com uma pasta só.
+        let mut uma = app_com(1, Layout::default());
+        assert!(!uma.start_reorder(0, uma.bubbles()[0].c));
     }
 
     #[test]

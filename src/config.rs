@@ -74,6 +74,18 @@ impl Config {
         self.folders.push(folder);
         true
     }
+
+    /// Move a pasta da posição `from` para `to`, empurrando as do meio.
+    /// Retorna `false` se nada mudou (mesma posição ou índice inválido).
+    pub fn move_folder(&mut self, from: usize, to: usize) -> bool {
+        let n = self.folders.len();
+        if from == to || from >= n || to >= n {
+            return false;
+        }
+        let folder = self.folders.remove(from);
+        self.folders.insert(to, folder);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -133,5 +145,21 @@ mod tests {
         }
         assert!(!cfg.add_folder(PathBuf::from("f")));
         assert_eq!(cfg.folders.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn move_folder_reordena() {
+        let mut cfg = Config::default();
+        for n in ["a", "b", "c", "d"] {
+            cfg.add_folder(PathBuf::from(n));
+        }
+        let nomes = |cfg: &Config| cfg.folders.iter().map(|p| p.display().to_string()).collect::<String>();
+        assert!(cfg.move_folder(0, 2));
+        assert_eq!(nomes(&cfg), "bcad");
+        assert!(cfg.move_folder(3, 0));
+        assert_eq!(nomes(&cfg), "dbca");
+        assert!(!cfg.move_folder(1, 1));
+        assert!(!cfg.move_folder(0, 9));
+        assert_eq!(nomes(&cfg), "dbca");
     }
 }

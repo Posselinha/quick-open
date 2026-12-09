@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -32,7 +32,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -301,19 +302,56 @@ impl State {
         }
 
         self.app.hover = Some(p);
-        if let Some((start, Some(Target::Big))) = self.press
+
+        if self.app.reorder.is_some() {
+            if left_down {
+                self.app.move_reorder(p);
+                self.present();
+            } else {
+                // O "soltar" se perdeu: termina como se tivesse soltado aqui.
+                self.end_reorder(true);
+            }
+            return;
+        }
+
+        if let Some((start, Some(target))) = self.press
             && left_down
             && ((p.0 - start.0).powi(2) + (p.1 - start.1).powi(2)).sqrt() > DRAG_THRESHOLD
         {
-            let cursor = cursor_pos();
-            let grab = (
-                (cursor.0 - self.pos.0) as f32 / self.scale,
-                (cursor.1 - self.pos.1) as f32 / self.scale,
-            );
-            self.drag = Some(Drag { grab });
-            self.press = None;
+            match target {
+                Target::Big => {
+                    let cursor = cursor_pos();
+                    let grab = (
+                        (cursor.0 - self.pos.0) as f32 / self.scale,
+                        (cursor.1 - self.pos.1) as f32 / self.scale,
+                    );
+                    self.drag = Some(Drag { grab });
+                    self.press = None;
+                }
+                Target::Bubble(i) => {
+                    if self.app.start_reorder(i, start) {
+                        self.press = None;
+                        self.app.move_reorder(p);
+                        self.present();
+                        return;
+                    }
+                }
+                Target::Badge(_) => {}
+            }
         }
         self.redraw_if_changed();
+    }
+
+    /// Termina a reordenação: grava a nova ordem (`commit`) ou volta como estava.
+    fn end_reorder(&mut self, commit: bool) {
+        if commit {
+            if self.app.finish_reorder() {
+                self.app.config.save();
+            }
+        } else {
+            self.app.reorder = None;
+        }
+        self.present();
     }
 
     fn end_drag(&mut self) {
@@ -352,6 +390,10 @@ impl State {
         unsafe { ReleaseCapture() };
         if self.drag.is_some() {
             self.end_drag();
+            return;
+        }
+        if self.app.reorder.is_some() {
+            self.end_reorder(true);
             return;
         }
         let Some((_, pressed)) = self.press.take() else { return };
@@ -486,10 +528,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            WM_KEYDOWN if wp as u32 == VK_ESCAPE as u32 => {
+                // Esc cancela a reordenação em andamento.
+                let s = &mut *ptr;
+                if s.app.reorder.is_some() {
+                    ReleaseCapture();
+                    s.end_reorder(false);
+                }
+                0
+            }
             WM_APP_BLUR => {
                 let s = &mut *ptr;
+                // Perdeu o foco no meio de uma reordenação: volta como estava.
+                let was_reordering = s.app.reorder.take().is_some();
                 if s.app.expanded && !s.app.picking && s.drag.is_none() && !s.keep_open {
                     s.set_expanded(false);
+                } else if was_reordering {
+                    s.present();
                 }
                 0
             }
