@@ -1,6 +1,6 @@
 # Quick Open
 
-Widget para Windows, escrito em Rust, que fica sempre por cima das outras janelas e abre até 5 pastas no VS Code com um clique.
+Widget para Windows, escrito em Rust, que fica sempre por cima das outras janelas e abre até 20 pastas no VS Code com um clique: 5 no arco e as demais num menu.
 
 O widget é um círculo azul pequeno. Ao clicar nele, as pastas aparecem como bolinhas em arco ao lado, e cada bolinha abre a sua pasta numa janela nova do VS Code.
 
@@ -17,11 +17,12 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Abrir ou fechar o arco de pastas | Clique no círculo azul |
 | Mover o widget | Arraste o círculo azul |
 | Abrir uma pasta no VS Code | Clique na bolinha dela; o nome aparece ao passar o mouse |
-| Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 5 pastas, ou arraste a pasta do Explorer até o widget |
+| Adicionar pasta | Clique na bolinha **+**, que aparece enquanto houver menos de 20 pastas, ou arraste a pasta do Explorer até o widget |
+| Ver as pastas além da 5ª | Com mais de 5 pastas, a 5ª posição do arco vira **…**: clique para abrir uma delas ou remover pelo submenu **Remover** |
 | Remover pasta | Passe o mouse na bolinha e clique no **×** |
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
 | Abrir ou fechar o arco pelo teclado | **Ctrl+Alt+Shift+Q**, de qualquer programa |
-| Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **5**, na ordem do arco |
+| Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **9**, na ordem do config (o menu do **…** mostra o atalho de cada uma) |
 | Menu (Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul |
 
 O arco também fecha sozinho quando você clica fora dele.

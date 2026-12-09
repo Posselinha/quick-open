@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, MAX_FOLDERS};
+use crate::config::{ARC_SLOTS, Config, MAX_FOLDERS};
 use crate::render::{Align, Canvas, Fonts, Rgba, measure};
 
 /// Janela no modo mínimo (só o círculo grande).
@@ -109,6 +109,8 @@ pub fn choose_layout(bubbles: usize, center: (f32, f32), work: (f32, f32, f32, f
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BubbleKind {
     Folder(usize),
+    /// Abre o menu com as pastas que não cabem no arco.
+    More,
     Add,
 }
 
@@ -201,10 +203,24 @@ impl App {
         }
     }
 
-    /// Quantidade de bolinhas no arco (pastas + o "+", se couber mais uma).
+    /// Pastas que aparecem como bolinha no arco. Com mais de `ARC_SLOTS`, a última
+    /// posição fica para o "…" e as demais pastas vão para o menu dele.
+    pub fn arc_folders(&self) -> usize {
+        let n = self.config.folders.len();
+        if n <= ARC_SLOTS { n } else { ARC_SLOTS - 1 }
+    }
+
+    /// Índices em `config.folders` das pastas que ficam no menu do "…".
+    pub fn overflow(&self) -> std::ops::Range<usize> {
+        self.arc_folders()..self.config.folders.len()
+    }
+
+    /// Quantidade de bolinhas no arco: pastas, o "…" (se houver) e o "+" (se couber mais uma).
     pub fn bubble_count(&self) -> usize {
         let n = self.config.folders.len();
-        if n < MAX_FOLDERS { n + 1 } else { n }
+        let more = usize::from(!self.overflow().is_empty());
+        let add = usize::from(n < MAX_FOLDERS);
+        self.arc_folders() + more + add
     }
 
     /// Centro da posição `i` de um arco com `n` bolinhas.
@@ -221,12 +237,15 @@ impl App {
             return Vec::new();
         }
         // Durante a reordenação, as outras pastas já abrem espaço onde ela vai cair.
-        let mut order: Vec<usize> = (0..self.config.folders.len()).collect();
+        let mut order: Vec<usize> = (0..self.arc_folders()).collect();
         if let Some(r) = self.reorder {
             let f = order.remove(r.from);
             order.insert(r.to, f);
         }
         let mut kinds: Vec<BubbleKind> = order.into_iter().map(BubbleKind::Folder).collect();
+        if !self.overflow().is_empty() {
+            kinds.push(BubbleKind::More);
+        }
         if self.config.folders.len() < MAX_FOLDERS {
             kinds.push(BubbleKind::Add);
         }
@@ -247,7 +266,7 @@ impl App {
 
     /// Começa a arrastar a bolinha `i` (só pastas), pega no ponto `p`.
     pub fn start_reorder(&mut self, i: usize, p: (f32, f32)) -> bool {
-        if self.reorder.is_some() || self.config.folders.len() < 2 {
+        if self.reorder.is_some() || self.arc_folders() < 2 {
             return false;
         }
         let geos = self.bubbles();
@@ -269,7 +288,7 @@ impl App {
         let m = SMALL_R + 2.0;
         r.pos = ((p.0 + r.grab.0).clamp(m, w - m), (p.1 + r.grab.1).clamp(m, h - m));
         let n = self.bubble_count();
-        r.to = (0..self.config.folders.len())
+        r.to = (0..self.arc_folders())
             .min_by(|&a, &b| {
                 dist(r.pos, self.arc_point(a, n)).total_cmp(&dist(r.pos, self.arc_point(b, n)))
             })
@@ -406,6 +425,17 @@ impl App {
                         let d = 2.6;
                         canvas.line((b.0 - d, b.1 - d), (b.0 + d, b.1 + d), WHITE, 1.4);
                         canvas.line((b.0 - d, b.1 + d), (b.0 + d, b.1 - d), WHITE, 1.4);
+                    }
+                }
+                BubbleKind::More => {
+                    canvas.circle_stroke(g.c, SMALL_R - 1.0, Rgba::rgb(150, 150, 158), 2.0);
+                    for dx in [-5.0, 0.0, 5.0] {
+                        canvas.circle((g.c.0 + dx, g.c.1), 1.8, WHITE);
+                    }
+                    if is_near {
+                        let n = self.overflow().len();
+                        let text = if n == 1 { "Mais 1 pasta".to_owned() } else { format!("Mais {n} pastas") };
+                        label = Some((g.c, text, false));
                     }
                 }
                 BubbleKind::Add => {
@@ -632,6 +662,51 @@ mod tests {
         // Nem com uma pasta só.
         let mut uma = app_com(1, Layout::default());
         assert!(!uma.start_reorder(0, uma.bubbles()[0].c));
+    }
+
+    fn tipos(app: &App) -> Vec<BubbleKind> {
+        (0..app.bubble_count()).map(|i| app.bubble_kind(i).unwrap()).collect()
+    }
+
+    #[test]
+    fn ate_cinco_pastas_todas_no_arco() {
+        let app = app_com(ARC_SLOTS, Layout::default());
+        let mut esperado: Vec<BubbleKind> = (0..ARC_SLOTS).map(BubbleKind::Folder).collect();
+        esperado.push(BubbleKind::Add);
+        assert_eq!(tipos(&app), esperado);
+        assert!(app.overflow().is_empty());
+    }
+
+    #[test]
+    fn mais_de_cinco_pastas_usam_o_mais() {
+        let app = app_com(7, Layout::default());
+        let mut esperado: Vec<BubbleKind> = (0..ARC_SLOTS - 1).map(BubbleKind::Folder).collect();
+        esperado.extend([BubbleKind::More, BubbleKind::Add]);
+        assert_eq!(tipos(&app), esperado);
+        assert_eq!(app.overflow(), ARC_SLOTS - 1..7);
+        assert_eq!(app.bubble_count(), esperado.len());
+    }
+
+    #[test]
+    fn no_limite_o_mais_some() {
+        let app = app_com(MAX_FOLDERS, Layout::default());
+        assert_eq!(tipos(&app).last(), Some(&BubbleKind::More));
+        assert_eq!(app.overflow().len(), MAX_FOLDERS - (ARC_SLOTS - 1));
+    }
+
+    #[test]
+    fn reordenar_fica_dentro_do_arco() {
+        let mut app = app_com(8, Layout::default());
+        let n = app.bubble_count();
+        assert!(app.start_reorder(0, app.bubbles()[0].c));
+        // Levar até a posição do "…" ou do "+" cai na última pasta do arco.
+        app.move_reorder(app.arc_point(n - 1, n));
+        assert_eq!(app.reorder.unwrap().to, app.arc_folders() - 1);
+        assert!(app.finish_reorder());
+        assert_eq!(app.config.folders[ARC_SLOTS - 2].path, PathBuf::from("C:\\p0"));
+        // O "…" não se arrasta.
+        let mais = tipos(&app).iter().position(|k| *k == BubbleKind::More).unwrap();
+        assert!(!app.start_reorder(mais, app.bubbles()[mais].c));
     }
 
     #[test]

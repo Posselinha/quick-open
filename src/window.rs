@@ -33,7 +33,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MessageBoxW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -46,8 +47,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout};
-use crate::config::{self, Config, Loaded, MAX_FOLDERS};
+use crate::app::{App, BubbleKind, ICON_SIZE, Target, choose_layout, folder_name};
+use crate::config::{self, Config, Loaded};
 use crate::{autostart, launcher};
 use crate::render::{Canvas, Fonts};
 
@@ -63,6 +64,10 @@ const WM_APP_WARN: u32 = WM_APP + 5;
 const MENU_AUTOSTART: u32 = 1;
 const MENU_CONFIG: u32 = 2;
 const MENU_QUIT: u32 = 3;
+/// Comandos do menu do "…": abrir e remover a pasta `i` da lista do menu.
+const MENU_OPEN: u32 = 100;
+const MENU_REMOVE: u32 = 200;
+const WM_APP_MORE: u32 = WM_APP + 6;
 /// Atalhos globais: Ctrl+Alt+Shift. Sem o Shift, Ctrl+Alt é o AltGr nos teclados
 /// ABNT2 e roubaria o "/" (AltGr+Q) e o ¹²³£¢ (AltGr+1…5) de todos os programas.
 const HOTKEY_MODS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
@@ -70,13 +75,19 @@ const HOTKEY_MODS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_N
 const HOTKEY_ARC: i32 = 10;
 /// Id do atalho da primeira pasta; as outras seguem em sequência.
 const HOTKEY_FOLDER: i32 = 1;
-/// (id, tecla virtual): Ctrl+Alt+Shift+1…5 para as pastas e +Q para o arco.
+/// Pastas com atalho (Ctrl+Alt+Shift+1…9), na ordem do config.
+const HOTKEY_FOLDERS: i32 = 9;
+/// (id, tecla virtual): Ctrl+Alt+Shift+1…9 para as pastas e +Q para o arco.
 const HOTKEYS: &[(i32, u32)] = &[
     (HOTKEY_FOLDER, b'1' as u32),
     (HOTKEY_FOLDER + 1, b'2' as u32),
     (HOTKEY_FOLDER + 2, b'3' as u32),
     (HOTKEY_FOLDER + 3, b'4' as u32),
     (HOTKEY_FOLDER + 4, b'5' as u32),
+    (HOTKEY_FOLDER + 5, b'6' as u32),
+    (HOTKEY_FOLDER + 6, b'7' as u32),
+    (HOTKEY_FOLDER + 7, b'8' as u32),
+    (HOTKEY_FOLDER + 8, b'9' as u32),
     (HOTKEY_ARC, b'Q' as u32),
 ];
 /// Movimento mínimo (em pontos) para um clique virar arrasto.
@@ -502,7 +513,7 @@ impl State {
         if id == HOTKEY_ARC {
             let expand = !self.app.expanded;
             self.set_expanded(expand);
-        } else if (HOTKEY_FOLDER..HOTKEY_FOLDER + MAX_FOLDERS as i32).contains(&id) {
+        } else if (HOTKEY_FOLDER..HOTKEY_FOLDER + HOTKEY_FOLDERS).contains(&id) {
             self.open_folder((id - HOTKEY_FOLDER) as usize);
         }
     }
@@ -516,17 +527,47 @@ impl State {
             Target::Bubble(i) => match self.app.bubble_kind(i) {
                 Some(BubbleKind::Folder(idx)) => self.open_folder(idx),
                 Some(BubbleKind::Add) => self.start_picking(),
+                // O menu roda um loop modal: abre depois, fora deste handler.
+                Some(BubbleKind::More) => unsafe {
+                    PostMessageW(self.hwnd, WM_APP_MORE, 0, 0);
+                },
                 None => {}
             },
             Target::Badge(i) => {
                 if let Some(BubbleKind::Folder(idx)) = self.app.bubble_kind(i) {
-                    let removed = self.app.config.folders.remove(idx);
-                    self.app.errors.remove(&removed.path);
-                    self.save_config();
-                    self.refresh_arc();
+                    self.remove_folder(idx);
                 }
             }
         }
+    }
+
+    fn remove_folder(&mut self, idx: usize) {
+        if idx >= self.app.config.folders.len() {
+            return;
+        }
+        let removed = self.app.config.folders.remove(idx);
+        self.app.errors.remove(&removed.path);
+        self.save_config();
+        self.refresh_arc();
+    }
+
+    /// Itens do menu do "…": nome da pasta, o erro (se houver) e o atalho dela.
+    fn more_items(&self) -> Vec<MoreItem> {
+        self.app
+            .overflow()
+            .map(|idx| {
+                let path = self.app.config.folders[idx].path.clone();
+                let mut text = menu_escape(&folder_name(&path));
+                if let Some(e) = self.app.errors.get(&path) {
+                    text += &format!(" ({})", menu_escape(e));
+                }
+                if (idx as i32) < HOTKEY_FOLDERS {
+                    // O tab (\t) alinha o atalho à direita, como nos menus do Windows.
+                    text += &format!("\tCtrl+Alt+Shift+{}", idx + 1);
+                }
+                MoreItem { path, text }
+            })
+            .collect()
     }
 
     fn start_picking(&mut self) {
@@ -612,7 +653,44 @@ fn track_menu(hwnd: HWND, autostart_on: bool) -> u32 {
         AppendMenuW(menu, MF_STRING, MENU_CONFIG as usize, config.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr());
+        popup_at_cursor(hwnd, menu)
+    }
+}
 
+/// Uma pasta do menu do "…": caminho (para achá-la de novo depois do menu) e texto.
+struct MoreItem {
+    path: PathBuf,
+    text: String,
+}
+
+/// Mostra o menu do "…" com as pastas que não cabem no arco: clicar abre, e o
+/// submenu "Remover" tira da lista. Devolve `MENU_OPEN + i` ou `MENU_REMOVE + i`
+/// (`i` = posição em `items`), ou 0. Como `track_menu`, não toca no estado.
+fn track_more_menu(hwnd: HWND, items: &[MoreItem]) -> u32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        let remove = CreatePopupMenu();
+        if menu.is_null() || remove.is_null() {
+            return 0;
+        }
+        // As strings precisam viver até o menu fechar.
+        let texts: Vec<Vec<u16>> = items.iter().map(|it| wide(&it.text)).collect();
+        let names: Vec<Vec<u16>> =
+            items.iter().map(|it| wide(&menu_escape(&folder_name(&it.path)))).collect();
+        for (i, (text, name)) in texts.iter().zip(&names).enumerate() {
+            AppendMenuW(menu, MF_STRING, (MENU_OPEN + i as u32) as usize, text.as_ptr());
+            AppendMenuW(remove, MF_STRING, (MENU_REMOVE + i as u32) as usize, name.as_ptr());
+        }
+        let remove_label = wide("Remover");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_POPUP, remove as usize, remove_label.as_ptr());
+        popup_at_cursor(hwnd, menu)
+    }
+}
+
+/// Mostra o menu no cursor, espera a escolha e o destrói (com os submenus).
+unsafe fn popup_at_cursor(hwnd: HWND, menu: HMENU) -> u32 {
+    unsafe {
         // Sem isso o menu não fecha ao clicar fora (comportamento documentado do Windows).
         SetForegroundWindow(hwnd);
         let (x, y) = cursor_pos();
@@ -621,6 +699,11 @@ fn track_menu(hwnd: HWND, autostart_on: bool) -> u32 {
         DestroyMenu(menu);
         cmd as u32
     }
+}
+
+/// No texto de menu, "&" marca a tecla de atalho; "&&" mostra o "&".
+fn menu_escape(s: &str) -> String {
+    s.replace('&', "&&")
 }
 
 fn show_error(hwnd: HWND, text: &str) {
@@ -734,6 +817,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         None => show_error(hwnd, "Pasta de configuração não encontrada"),
                     },
                     _ => {}
+                }
+                0
+            }
+            WM_APP_MORE => {
+                let items = (*ptr).more_items();
+                // Nenhuma referência ao estado vive durante o menu.
+                let cmd = track_more_menu(hwnd, &items);
+                let pick = |base: u32| {
+                    cmd.checked_sub(base).and_then(|i| items.get(i as usize))
+                };
+                // Acha a pasta pelo caminho: a lista pode ter mudado com o menu aberto.
+                let s = &mut *ptr;
+                let index_of = |s: &State, it: &MoreItem| s.app.config.folders.iter().position(|f| f.path == it.path);
+                if let Some(it) = pick(MENU_REMOVE) {
+                    if let Some(idx) = index_of(s, it) {
+                        s.remove_folder(idx);
+                    }
+                } else if let Some(it) = pick(MENU_OPEN) {
+                    if let Some(idx) = index_of(s, it) {
+                        s.open_folder(idx);
+                    }
                 }
                 0
             }

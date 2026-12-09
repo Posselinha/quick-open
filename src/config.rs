@@ -5,7 +5,11 @@ use std::time::SystemTime;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_FOLDERS: usize = 5;
+/// Total de pastas. Até `ARC_SLOTS` aparecem no arco; além disso, as outras ficam
+/// no menu da bolinha "…".
+pub const MAX_FOLDERS: usize = 20;
+/// Posições de pasta no arco. Com mais pastas, a última vira a bolinha "…".
+pub const ARC_SLOTS: usize = 5;
 
 /// Uma pasta do arco, com cor e ícone opcionais.
 ///
@@ -278,9 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn limita_a_cinco_pastas() {
-        let json = r#"{"folders":["1","2","3","4","5","6","7"]}"#;
-        assert_eq!(Config::parse(json).unwrap().folders.len(), MAX_FOLDERS);
+    fn limita_o_total_de_pastas() {
+        let pastas: Vec<String> = (0..MAX_FOLDERS + 3).map(|i| format!("\"p{i}\"")).collect();
+        let json = format!(r#"{{"folders":[{}]}}"#, pastas.join(","));
+        assert_eq!(Config::parse(&json).unwrap().folders.len(), MAX_FOLDERS);
     }
 
     #[test]
@@ -288,10 +293,10 @@ mod tests {
         let mut cfg = Config::default();
         assert!(cfg.add_folder(PathBuf::from("a")));
         assert!(!cfg.add_folder(PathBuf::from("a")));
-        for n in ["b", "c", "d", "e"] {
-            assert!(cfg.add_folder(PathBuf::from(n)));
+        for i in 1..MAX_FOLDERS {
+            assert!(cfg.add_folder(PathBuf::from(format!("p{i}"))));
         }
-        assert!(!cfg.add_folder(PathBuf::from("f")));
+        assert!(!cfg.add_folder(PathBuf::from("mais uma")));
         assert_eq!(cfg.folders.len(), MAX_FOLDERS);
     }
 
