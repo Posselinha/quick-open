@@ -47,9 +47,10 @@ impl Opener {
         }
     }
 
-    pub fn open(self, folder: &Path) -> Result<(), String> {
+    /// `reuse_window`: no VS Code, usar a última janela ativa em vez de uma nova.
+    pub fn open(self, folder: &Path, reuse_window: bool) -> Result<(), String> {
         match self {
-            Opener::VsCode => open_in_vscode(folder),
+            Opener::VsCode => open_in_vscode(folder, reuse_window),
             Opener::Explorer => open_in_explorer(folder),
             Opener::Terminal => open_terminal(folder),
         }
@@ -123,11 +124,16 @@ fn shell_execute(file: &str, params: &str, dir: &Path) -> Result<(), u32> {
     }
 }
 
-/// Abre a pasta (ou o workspace) em uma nova janela do VS Code.
-pub fn open_in_vscode(folder: &Path) -> Result<(), String> {
+/// Argumento do VS Code: `-r` reaproveita a última janela ativa, `-n` abre uma nova.
+fn window_flag(reuse_window: bool) -> &'static str {
+    if reuse_window { "-r" } else { "-n" }
+}
+
+/// Abre a pasta (ou o workspace) no VS Code, numa janela nova ou na última ativa.
+pub fn open_in_vscode(folder: &Path, reuse_window: bool) -> Result<(), String> {
     check_target(folder)?;
     let mut cmd = Command::new(code_command());
-    cmd.arg("-n").arg(folder);
+    cmd.arg(window_flag(reuse_window)).arg(folder);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()
@@ -151,8 +157,16 @@ mod tests {
     fn pasta_inexistente_da_erro_sem_abrir_nada() {
         let p = Path::new(r"C:\nao\existe\quick-open-teste");
         for o in [Opener::VsCode, Opener::Explorer, Opener::Terminal] {
-            assert_eq!(o.open(p), Err("A pasta não existe mais".into()));
+            for reuse in [false, true] {
+                assert_eq!(o.open(p, reuse), Err("A pasta não existe mais".into()));
+            }
         }
+    }
+
+    #[test]
+    fn reusar_janela_troca_o_argumento() {
+        assert_eq!(window_flag(false), "-n");
+        assert_eq!(window_flag(true), "-r");
     }
 
     #[test]

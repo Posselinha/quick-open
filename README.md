@@ -2,7 +2,7 @@
 
 Widget para Windows, escrito em Rust, que fica sempre por cima das outras janelas e abre até 20 pastas no VS Code com um clique: 5 no arco e as demais num menu.
 
-O widget é um círculo azul pequeno. Ao clicar nele, as pastas aparecem como bolinhas em arco ao lado, e cada bolinha abre a sua pasta numa janela nova do VS Code.
+O widget é um círculo azul pequeno. Ao clicar nele, as pastas aparecem como bolinhas em arco ao lado, e cada bolinha abre a sua pasta numa janela nova do VS Code (ou na janela que já está aberta, se você preferir).
 
 ## Download
 
@@ -26,7 +26,8 @@ Como o executável não tem assinatura digital, o Windows SmartScreen pode avisa
 | Mudar a ordem das pastas | Arraste a bolinha para outra posição do arco (Esc cancela) |
 | Abrir ou fechar o arco pelo teclado | **Ctrl+Alt+Shift+Q**, de qualquer programa |
 | Abrir uma pasta pelo teclado | **Ctrl+Alt+Shift+1** a **9**, na ordem do config (o menu do **…** mostra o atalho de cada uma) |
-| Menu (Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul |
+| Abrir na janela do VS Code que já está aberta, em vez de uma nova | Botão direito no círculo azul → marque **Reusar a janela do VS Code** |
+| Menu (Reusar a janela do VS Code, Iniciar com o Windows, Abrir config.json, Sair) | Botão direito no círculo azul |
 
 O arco também fecha sozinho quando você clica fora dele.
 
@@ -72,6 +73,7 @@ As pastas e a posição do ícone ficam em `%APPDATA%\quick-open\config\config.j
     "C:\\projetos\\meu-app",
     { "path": "C:\\projetos\\outro", "color": "#e8a33d", "icon": "★" }
   ],
+  "reuse_window": false,
   "pos_px": [291, 279]
 }
 ```
@@ -79,6 +81,8 @@ As pastas e a posição do ícone ficam em `%APPDATA%\quick-open\config\config.j
 Cada item pode ser uma pasta ou um arquivo `.code-workspace` (o rótulo mostra "(workspace)"), e pode ser só o caminho ou um objeto com campos opcionais:
 - `color`: cor do contorno da bolinha, em `#RRGGBB` ou `#RGB`. Uma cor inválida é ignorada.
 - `icon`: até 2 caracteres no lugar das iniciais, como `★`, `API` ou um emoji. O emoji aparece em uma cor só, e um caractere que nenhuma fonte do Windows tenha é trocado pelas iniciais.
+
+`reuse_window`: com `true`, a pasta abre na última janela ativa do VS Code (`code -r`) em vez de uma janela nova (`code -n`). É o mesmo que marcar **Reusar a janela do VS Code** no menu.
 
 O próprio arquivo traz esse resumo, com um exemplo e sugestões de cores e símbolos, na chave `_ajuda` do topo. JSON não aceita comentários, então a ajuda é uma chave comum: o programa a regrava e a ignora na leitura.
 
@@ -97,7 +101,7 @@ O widget não usa framework de interface. Ele desenha tudo em software e entrega
 | `src/app.rs` | Estado, geometria do arco, teste de clique e o que desenhar |
 | `src/render.rs` | Desenho: círculos e linhas com `tiny-skia`, texto com `ab_glyph` e a fonte Segoe UI |
 | `src/config.rs` | Leitura e gravação do `config.json` |
-| `src/launcher.rs` | Executa `code -n <pasta>` sem abrir console |
+| `src/launcher.rs` | Executa `code -n <pasta>` (ou `-r`, para reusar a janela) sem abrir console |
 
 ## Publicar uma versão
 

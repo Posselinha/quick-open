@@ -67,6 +67,7 @@ const WM_APP_WARN: u32 = WM_APP + 5;
 const MENU_AUTOSTART: u32 = 1;
 const MENU_CONFIG: u32 = 2;
 const MENU_QUIT: u32 = 3;
+const MENU_REUSE: u32 = 4;
 /// Comandos do menu do "…": abrir e remover a pasta `i` da lista do menu.
 const MENU_OPEN: u32 = 100;
 const MENU_REMOVE: u32 = 200;
@@ -504,7 +505,7 @@ impl State {
     /// aparecer (útil no atalho).
     fn open_folder(&mut self, idx: usize, opener: Opener) {
         let Some(folder) = self.app.config.folders.get(idx).map(|f| f.path.clone()) else { return };
-        match opener.open(&folder) {
+        match opener.open(&folder, self.app.config.reuse_window) {
             Ok(()) => {
                 self.app.errors.remove(&folder);
                 self.set_expanded(false);
@@ -670,17 +671,19 @@ impl State {
 
 /// Mostra o menu do botão direito no cursor e devolve o comando escolhido (0 = nenhum).
 /// Não toca no estado: durante o menu, outras mensagens podem chegar ao `wndproc`.
-fn track_menu(hwnd: HWND, autostart_on: bool) -> u32 {
+fn track_menu(hwnd: HWND, autostart_on: bool, reuse_on: bool) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return 0;
         }
-        let check = if autostart_on { MF_CHECKED } else { MF_UNCHECKED };
+        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let reuse = wide("Reusar a janela do VS Code");
         let autostart = wide("Iniciar com o Windows");
         let config = wide("Abrir config.json");
         let quit = wide("Sair");
-        AppendMenuW(menu, MF_STRING | check, MENU_AUTOSTART as usize, autostart.as_ptr());
+        AppendMenuW(menu, MF_STRING | check(reuse_on), MENU_REUSE as usize, reuse.as_ptr());
+        AppendMenuW(menu, MF_STRING | check(autostart_on), MENU_AUTOSTART as usize, autostart.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_CONFIG as usize, config.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr());
@@ -846,9 +849,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_MENU => {
                 let autostart_on = autostart::is_enabled();
+                let reuse_on = (*ptr).app.config.reuse_window;
                 // Nenhuma referência ao estado vive durante o menu nem as caixas de erro.
-                match track_menu(hwnd, autostart_on) {
+                match track_menu(hwnd, autostart_on, reuse_on) {
                     MENU_QUIT => (*ptr).quit(),
+                    MENU_REUSE => {
+                        let s = &mut *ptr;
+                        // Uma edição à mão no config.json não pode ser apagada.
+                        s.reload_config_if_changed();
+                        s.app.config.reuse_window = !reuse_on;
+                        s.save_config();
+                        s.present();
+                    }
                     MENU_AUTOSTART => {
                         if let Err(e) = autostart::set(!autostart_on) {
                             show_error(hwnd, &e);

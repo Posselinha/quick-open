@@ -100,6 +100,7 @@ struct HelpDoc {
     exemplo: Folder,
     color: &'static str,
     icon: &'static str,
+    reuse_window: &'static str,
     obs: &'static str,
 }
 
@@ -113,6 +114,7 @@ fn help_doc() -> HelpDoc {
         },
         color: "Cor do contorno da bolinha, em #RRGGBB ou #RGB. Exemplos: #3ec46d verde, #e8a33d laranja, #c678dd roxo, #e06c75 vermelho, #56b6c2 ciano, #fff branco.",
         icon: "Até 2 caracteres no lugar das iniciais. Letras (QO; API vira AP), símbolos (★ ♥ ⚙ ✓ ☕ ⚡ ♫ ✎) ou emoji (🚀 🌱 🔥, desenhados em uma cor só).",
+        reuse_window: "true abre a pasta na última janela ativa do VS Code (code -r); false abre uma janela nova (code -n). Também muda pelo menu do botão direito no círculo azul.",
         obs: "Nos caminhos, cada barra vai dobrada, como no exemplo. Esta ajuda é regravada pelo programa: editá-la ou apagá-la não muda nada.",
     }
 }
@@ -133,6 +135,10 @@ pub struct Config {
     help: Help,
     #[serde(default)]
     pub folders: Vec<Folder>,
+    /// Abrir no VS Code reaproveitando a última janela ativa (`code -r`) em vez de
+    /// abrir uma janela nova (`code -n`). Marcado pelo menu do botão direito.
+    #[serde(default)]
+    pub reuse_window: bool,
     /// Formato antigo: canto do ícone em pontos lógicos. Só é lido (para migrar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f32; 2]>,
@@ -279,6 +285,15 @@ mod tests {
         let cfg = Config::parse("{}").unwrap();
         assert!(cfg.folders.is_empty());
         assert_eq!(cfg.pos, None);
+        assert!(!cfg.reuse_window);
+    }
+
+    #[test]
+    fn reuse_window_e_lido_e_gravado() {
+        let cfg = Config::parse(r#"{"reuse_window": true}"#).unwrap();
+        assert!(cfg.reuse_window);
+        let json = serde_json::to_string(&Config::default()).unwrap();
+        assert!(json.contains(r#""reuse_window":false"#), "{json}");
     }
 
     #[test]
